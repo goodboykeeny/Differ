@@ -210,6 +210,10 @@ fn the_split_preview_reaches_its_end_with_the_text() {
 fn the_preview_font_setting_changes_only_the_preview_body() {
     use cpui_render::FontKind;
     let (mut app, dir) = readme("md-font", false, PreviewMode::Split);
+    // 换到不带界面字体的主题：「石墨·昼」自带衬线的界面字体，正文不设字体时与它不同。
+    app.set_named_theme(false, 1);
+    app.set_theme(winit::window::Theme::Light);
+    assert_eq!(app.current_theme_font(), None);
     let widths = |app: &App| {
         let renderer = app.frame.renderer.as_ref().unwrap();
         let width = |kind| {
