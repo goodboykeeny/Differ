@@ -298,3 +298,61 @@ fn branch_changes_fall_back_when_the_source_branch_is_unknown() {
     let found = fixed(&git, Path::new(&path));
     assert_eq!(found, on("master", &["a.txt", "next.txt"]));
 }
+
+#[test]
+fn a_task_patch_applies_to_another_worktree_with_untracked_and_renamed_files() {
+    let shell = Shell::with_vars(std::env::vars_os().collect());
+    let Ok(git) = Git::find(&shell) else {
+        return;
+    };
+    let root = crate::test_util::scratch("task-patch");
+    let tree = project(&root, "core", "task-3");
+    std::fs::write(tree.join("b.txt"), "b\n").unwrap();
+    git_at(&tree, &["add", "."]);
+    git_at(&tree, &["commit", "-q", "-m", "add b"]);
+    git_at(&tree, &["mv", "b.txt", "c [1].txt"]);
+    std::fs::create_dir_all(tree.join("dir")).unwrap();
+    std::fs::write(tree.join("dir/new file.txt"), "new\n").unwrap();
+    std::fs::write(tree.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+    let (rules, cancel) = (TaskRules::default(), Cancel::default());
+
+    // 整个项目：已提交、未提交、未跟踪的改动都在，能应用到基线上。
+    let changes = (git.task_changes(&tree, TaskRange::Branch, &rules, &cancel)).unwrap();
+    let base = changes.base.as_deref();
+    let patch = (git.task_patch(&tree, base, &changes.files, true, &cancel)).unwrap();
+    let main = root.join("core");
+    let file = root.join("all.patch");
+    std::fs::write(&file, &patch).unwrap();
+    git_at(&main, &["apply", &file.to_string_lossy()]);
+    let read = |name: &str| std::fs::read_to_string(main.join(name)).unwrap();
+    assert_eq!(read("a.txt"), "one\ntwo\nthree\n");
+    assert_eq!(read("c [1].txt"), "b\n");
+    assert_eq!(read("dir/new file.txt"), "new\n");
+
+    // 单个文件：只有这个文件的改动；未跟踪的文件是新增。
+    let one = |name: &str| {
+        let file = (changes.files.iter())
+            .find(|f| f.path.ends_with(name))
+            .unwrap();
+        (git.task_patch(&tree, base, std::slice::from_ref(file), false, &cancel)).unwrap()
+    };
+    let patch = one("a.txt");
+    assert!(patch.starts_with("diff --git a/a.txt b/a.txt"), "{patch}");
+    assert_eq!(patch.matches("diff --git").count(), 1, "{patch}");
+    let patch = one("new file.txt");
+    assert!(patch.contains("new file mode"), "{patch}");
+    assert!(patch.contains("+++ b/dir/new file.txt"), "{patch}");
+    assert_eq!(one("c [1].txt").matches("diff --git").count(), 1);
+
+    // 只看未提交的改动：补丁里没有已提交的那一处。
+    let changes = (git.task_changes(&tree, TaskRange::Uncommitted, &rules, &cancel)).unwrap();
+    let base = changes.base.as_deref();
+    let patch = (git.task_patch(&tree, base, &changes.files, true, &cancel)).unwrap();
+    assert!(
+        patch.contains("+three") && !patch.contains("+two"),
+        "{patch}"
+    );
+    assert!(patch.contains("rename from b.txt"), "{patch}");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
