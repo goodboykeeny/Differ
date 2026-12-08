@@ -158,6 +158,8 @@ impl App {
             MenuTarget::SearchResult(path, m)
         } else if let Some(i) = self.stash_context_target(x, y) {
             MenuTarget::StashRow(i)
+        } else if let Some(list) = self.commit_list_context_target(x, y) {
+            MenuTarget::CommitList(list)
         } else if let Some(path) = self.commit_context_target(x, y) {
             MenuTarget::CommitFile(path)
         } else if let Some((i, path)) = self.log_file_context_target(x, y) {
@@ -213,6 +215,28 @@ impl App {
         }
     }
 
+    /// 在提交视图文件菜单的「回滚」之前加上「移到更改列表」子菜单（有可以移动的文件时）。
+    fn add_change_list_menu(&self, menu: &mut Vec<MenuEntry>, paths: &[PathBuf]) {
+        let Some(lists) = self.change_list_menu(paths) else {
+            return;
+        };
+        let at = (menu.iter())
+            .position(|e| matches!(e, MenuEntry::Item(MenuCommand::GitRollbackFile, _)));
+        menu.insert(at.unwrap_or(menu.len()), lists);
+    }
+
+    /// 右键点在提交视图里一个自定义更改列表的标题行上：返回它是第几个列表。
+    fn commit_list_context_target(&self, x: f32, y: f32) -> Option<u8> {
+        if !self.commit_shown() || self.git.commit.hits_generation != self.git.generation {
+            return None;
+        }
+        match hit(&self.hits.commit, x, y)? {
+            CommitTarget::Group(CommitGroup::List(list))
+            | CommitTarget::GroupCheck(CommitGroup::List(list)) => Some(list),
+            _ => None,
+        }
+    }
+
     /// 右键点在提交视图改动列表里的一个文件上：选中它（不打开预览），返回它的路径。
     ///
     /// 点击目录或组标题时选中其下的各个文件，返回第一个文件的路径。
@@ -245,7 +269,7 @@ impl App {
                     .as_ref()?
                     .entries
                     .iter()
-                    .filter(|e| group.holds(e, self.git.commit.staging()))
+                    .filter(|e| self.git.commit.holds(group, e))
                     .map(|e| e.path.clone())
                     .collect();
                 let first = files.first()?.clone();
@@ -669,9 +693,13 @@ impl App {
                 shortcut_menu(has_keys, self.shortcut_customized(action))
             }
             MenuTarget::CommitFile(_) if self.commit_multi_selected() => {
-                let any_exists = (self.commit_selection().iter()).any(|path| self.may_exist(path));
-                commit_selection_menu(any_exists)
+                let paths = self.commit_selection();
+                let any_exists = paths.iter().any(|path| self.may_exist(path));
+                let mut menu = commit_selection_menu(any_exists);
+                self.add_change_list_menu(&mut menu, &paths);
+                menu
             }
+            MenuTarget::CommitList(_) => self.change_list_group_menu(),
             MenuTarget::CommitFile(path) => {
                 let mut menu = commit_file_menu(
                     self.may_exist(path),
@@ -688,6 +716,7 @@ impl App {
                 if let Some(at) = at {
                     menu.splice(at..at, stage);
                 }
+                self.add_change_list_menu(&mut menu, std::slice::from_ref(path));
                 menu
             }
             MenuTarget::SearchResult(_, m) => {

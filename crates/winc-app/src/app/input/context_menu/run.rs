@@ -31,6 +31,11 @@ impl App {
             MenuTarget::Tree(path) => self.run_tree_command(command, path),
             MenuTarget::Tab(id) => self.run_tab_command(command, id),
             MenuTarget::CommitFile(path) => self.run_commit_file_command(command, path),
+            MenuTarget::CommitList(list) => match command {
+                MenuCommand::CommitRenameList => self.ask_rename_change_list(list),
+                MenuCommand::CommitDeleteList => self.delete_change_list(list),
+                _ => {}
+            },
             // 提交上的分支子菜单：分支按弹出菜单时的列表解释。
             MenuTarget::LogCommit(_) if let MenuCommand::GitBranch(op, i) = command => {
                 if let Some(branch) = menu.branches.get(i).cloned() {

@@ -1,0 +1,115 @@
+//! 自定义更改列表的测试：新建、移动、重命名、删除，以及记在状态里的内容。
+
+use super::*;
+use crate::app::input::context_menu::{MenuCommand, MenuTarget};
+
+/// 改动列表里各组的标题，自上而下。
+fn group_titles(app: &App) -> Vec<String> {
+    let rows = app.commit_rows();
+    let groups = rows.iter().filter_map(|row| match row {
+        CommitRow::Group(group) => Some(app.git.commit.group_title(*group).to_owned()),
+        _ => None,
+    });
+    groups.collect()
+}
+
+#[test]
+fn changed_files_move_into_a_named_change_list_and_back() {
+    let Some((mut app, root)) = git_app("git-change-lists", false) else {
+        return;
+    };
+    // `make_repo` 修改过 `src/main.rs`；再暂存一个新文件，两个都在「更改」一组。
+    let (main, extra) = (root.join("src/main.rs"), root.join("extra.txt"));
+    std::fs::write(&extra, "x\n").unwrap();
+    git_in(&root, &["add", "-A"]);
+    app.git_refresh();
+    app.run_action(Action::ShowCommit);
+    paint(&mut app);
+    let changes = app.git.commit.group_title(CommitGroup::Changes).to_owned();
+    assert_eq!(group_titles(&app), std::slice::from_ref(&changes));
+
+    // 文件的菜单里新建更改列表：输入名称后文件移进去，列表排在「更改」之后。
+    app.open_context_menu(MenuTarget::CommitFile(main.clone()), (0.0, 0.0));
+    app.run_menu_command(MenuCommand::CommitNewList);
+    assert_eq!(app.focus, Focus::Prompt);
+    app.bars.goto_input.as_mut().unwrap().set_text(" local ");
+    app.submit_prompt();
+    assert_eq!(group_titles(&app), [changes.clone(), "local".to_owned()]);
+    let status = app.git.status.clone().unwrap();
+    let entry = |path: &Path| status.entries.iter().find(|e| e.path == path).unwrap();
+    assert!(app.git.commit.holds(CommitGroup::List(0), entry(&main)));
+    assert!(!app.git.commit.holds(CommitGroup::Changes, entry(&main)));
+    assert!(app.git.commit.holds(CommitGroup::Changes, entry(&extra)));
+    // 记在状态里，按仓库分开。
+    assert_eq!(
+        app.state.change_lists,
+        [(
+            root.clone(),
+            vec![winc_config::ChangeList {
+                name: "local".into(),
+                files: vec![main.clone()],
+            }],
+        )]
+    );
+    // 暂存区视图里没有自定义的列表。
+    app.run_commit_more_command(MenuCommand::CommitStagingArea);
+    assert!(!group_titles(&app).contains(&"local".to_owned()));
+    app.run_commit_more_command(MenuCommand::CommitChangeList);
+
+    // 另一个文件移进已有的列表。
+    app.open_context_menu(MenuTarget::CommitFile(extra.clone()), (0.0, 0.0));
+    app.run_menu_command(MenuCommand::CommitMoveToList(Some(0)));
+    assert_eq!(
+        app.git.commit.lists()[0].files,
+        [main.clone(), extra.clone()]
+    );
+
+    // 重命名：标题行的菜单。
+    app.open_context_menu(MenuTarget::CommitList(0), (0.0, 0.0));
+    app.run_menu_command(MenuCommand::CommitRenameList);
+    app.bars.goto_input.as_mut().unwrap().set_text("later");
+    app.submit_prompt();
+    assert_eq!(group_titles(&app), [changes.clone(), "later".to_owned()]);
+
+    // 移回默认的「更改」；空了的列表还显示着，可以删除。
+    app.open_context_menu(MenuTarget::CommitFile(main.clone()), (0.0, 0.0));
+    app.run_menu_command(MenuCommand::CommitMoveToList(None));
+    app.open_context_menu(MenuTarget::CommitFile(extra.clone()), (0.0, 0.0));
+    app.run_menu_command(MenuCommand::CommitMoveToList(None));
+    assert_eq!(group_titles(&app), [changes.clone(), "later".to_owned()]);
+    paint(&mut app);
+    app.open_context_menu(MenuTarget::CommitList(0), (0.0, 0.0));
+    app.run_menu_command(MenuCommand::CommitDeleteList);
+    assert_eq!(group_titles(&app), [changes]);
+    assert!(app.state.change_lists.is_empty());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn deleting_a_change_list_returns_its_files_to_changes() {
+    let Some((mut app, root)) = git_app("git-change-lists-delete", false) else {
+        return;
+    };
+    let main = root.join("src/main.rs");
+    app.run_action(Action::ShowCommit);
+    app.new_change_list("first", Vec::new());
+    app.new_change_list("second", vec![main.clone()]);
+    paint(&mut app);
+    // 右键点在自定义列表的标题行上：菜单是重命名、删除。
+    let (band, _) = *(app.hits.commit.iter())
+        .find(|(_, t)| *t == CommitTarget::Group(CommitGroup::List(1)))
+        .unwrap();
+    right_click(&mut app, (band.x + 60.0, band.y + band.h / 2.0));
+    let commands: Vec<MenuCommand> = menu_commands(&app).into_iter().map(|(c, _)| c).collect();
+    assert_eq!(
+        commands,
+        [MenuCommand::CommitRenameList, MenuCommand::CommitDeleteList]
+    );
+    app.run_menu_command(MenuCommand::CommitDeleteList);
+    let status = app.git.status.clone().unwrap();
+    let entry = status.entries.iter().find(|e| e.path == main).unwrap();
+    assert!(app.git.commit.holds(CommitGroup::Changes, entry));
+    assert_eq!(app.git.commit.lists().len(), 1);
+    assert_eq!(app.git.commit.lists()[0].name, "first");
+    let _ = std::fs::remove_dir_all(&root);
+}

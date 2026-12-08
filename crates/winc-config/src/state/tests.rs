@@ -133,6 +133,13 @@ fn sample() -> State {
         commit_check_todo: true,
         commit_reformat: true,
         sign_off_repos: vec![PathBuf::from("/a/项目")],
+        change_lists: vec![(
+            PathBuf::from("/a/项目"),
+            vec![ChangeList {
+                name: "本地".into(),
+                files: vec![PathBuf::from("/a/项目/x.rs")],
+            }],
+        )],
         pdf_thumbnails_hidden: true,
         markdown_toc_pinned: true,
         vim_marks: vec![('A', PathBuf::from("/a/项目/x.rs"), 12, 3)],

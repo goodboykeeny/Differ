@@ -627,8 +627,7 @@ impl App {
         let Some(status) = self.git.status.as_ref() else {
             return;
         };
-        let staging = self.git.commit.staging();
-        let held = || status.entries.iter().filter(|e| group.holds(e, staging));
+        let held = || (status.entries.iter()).filter(|e| self.git.commit.holds(group, e));
         let mut paths: Vec<PathBuf> = held()
             .filter(|e| self.git.commit.checked(e))
             .map(|e| e.path.clone())
@@ -908,6 +907,7 @@ impl App {
     pub(in crate::app::git) fn reset_commit_view(&mut self) {
         let old = std::mem::take(&mut self.git.commit);
         self.git.commit.results = old.results;
+        self.git.commit.lists = old.lists;
         self.git.commit.flat = old.flat;
         self.git.commit.sort = old.sort;
         self.git.commit.staging = old.staging;

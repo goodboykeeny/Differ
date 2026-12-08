@@ -310,14 +310,57 @@ impl CommitState {
         on.then_some(true)
     }
 
+    /// 当前仓库自定义的更改列表。
+    pub(crate) fn lists(&self) -> &[winc_config::ChangeList] {
+        &self.lists
+    }
+
+    /// 换成另一份自定义的更改列表（换了仓库，或者列表改了）。
+    pub(in crate::app) fn set_lists(&mut self, lists: Vec<winc_config::ChangeList>) {
+        if self.lists != lists {
+            self.lists = lists;
+            self.layout += 1;
+        }
+    }
+
+    /// `group` 是不是现在显示着的自定义更改列表：勾选式下已有的那些，空着也显示。
+    fn list_shown(&self, group: CommitGroup) -> bool {
+        matches!(group, CommitGroup::List(i) if !self.staging && usize::from(i) < self.lists.len())
+    }
+
+    /// `entry` 归入的自定义更改列表：只有勾选式下「更改」一组的文件可以归入。
+    pub(crate) fn list_of(&self, entry: &Entry) -> Option<u8> {
+        if self.lists.is_empty() || !CommitGroup::Changes.holds(entry, self.staging) || self.staging
+        {
+            return None;
+        }
+        let at = (self.lists.iter()).position(|list| list.files.contains(&entry.path))?;
+        u8::try_from(at).ok()
+    }
+
+    /// `entry` 是否属于 `group`：在 [`CommitGroup::holds`] 之上，归入自定义更改列表的文件不在
+    /// 「更改」一组里。
+    pub fn holds(&self, group: CommitGroup, entry: &Entry) -> bool {
+        match group {
+            CommitGroup::List(i) => self.list_of(entry) == Some(i),
+            CommitGroup::Changes => {
+                group.holds(entry, self.staging) && self.list_of(entry).is_none()
+            }
+            _ => group.holds(entry, self.staging),
+        }
+    }
+
+    /// 组的标题：自定义的更改列表是它的名称。
+    pub fn group_title(&self, group: CommitGroup) -> &str {
+        match group {
+            CommitGroup::List(i) => (self.lists.get(usize::from(i))).map_or("", |l| &l.name),
+            _ => group.title(),
+        }
+    }
+
     /// 一组的勾选状态，含义同 [`CommitState::members_state`]。
     pub fn group_state(&self, status: &Status, group: CommitGroup) -> Option<bool> {
-        self.tri_state(
-            status
-                .entries
-                .iter()
-                .filter(|e| group.holds(e, self.staging)),
-        )
+        self.tri_state(status.entries.iter().filter(|e| self.holds(group, e)))
     }
 
     /// `members`（`Status::entries` 的下标，见 [`CommitRows::group`]、[`CommitRows::dir`]）的
@@ -331,15 +374,16 @@ impl CommitState {
     /// 空的组不显示。`root` 是仓库的根目录，文件的路径按它算相对路径。
     pub(in crate::app::git) fn build_rows(&self, status: &Status, root: &Path) -> CommitRows {
         let mut out = CommitRows::default();
-        for group in CommitGroup::ALL {
+        for group in CommitGroup::all() {
             let files: Vec<(usize, &Path)> = status
                 .entries
                 .iter()
                 .enumerate()
-                .filter(|(_, e)| group.holds(e, self.staging))
+                .filter(|(_, e)| self.holds(group, e))
                 .map(|(i, e)| (i, e.path.strip_prefix(root).unwrap_or(&e.path)))
                 .collect();
-            if files.is_empty() {
+            // 自定义的更改列表空着也显示：可以改名、删除。
+            if files.is_empty() && !self.list_shown(group) {
                 continue;
             }
             out.rows.push(CommitRow::Group(group));
