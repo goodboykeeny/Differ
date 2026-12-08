@@ -315,6 +315,11 @@ impl CommitState {
         &self.lists
     }
 
+    /// 是否列着自定义的更改列表：勾选式下有列表时，没有更改也列出来。
+    pub(crate) fn lists_shown(&self) -> bool {
+        !self.staging && !self.lists.is_empty()
+    }
+
     /// 换成另一份自定义的更改列表（换了仓库，或者列表改了）。
     pub(in crate::app) fn set_lists(&mut self, lists: Vec<winc_config::ChangeList>) {
         if self.lists != lists {

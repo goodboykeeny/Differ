@@ -135,3 +135,31 @@ fn a_change_list_prompt_edits_the_repository_it_was_opened_for() {
     assert!(app.git.commit.lists().is_empty());
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn empty_change_lists_stay_listed_in_a_clean_repository() {
+    let Some((mut app, root)) = git_app("git-change-lists-clean", false) else {
+        return;
+    };
+    app.run_action(Action::ShowCommit);
+    app.new_change_list(root.clone(), "local", Vec::new());
+    // 提交掉全部更改：仓库干净了，列表的标题行还在，可以改名、删除。
+    git_in(&root, &["add", "-A"]);
+    git_in(&root, &["commit", "-q", "-m", "all"]);
+    app.git_refresh();
+    assert!(app.git.status.as_ref().unwrap().entries.is_empty());
+    paint(&mut app);
+    let (band, _) = *(app.hits.commit.iter())
+        .find(|(_, t)| *t == CommitTarget::Group(CommitGroup::List(0)))
+        .expect("the empty list has a header row");
+    right_click(&mut app, (band.x + 60.0, band.y + band.h / 2.0));
+    app.run_menu_command(MenuCommand::CommitDeleteList);
+    paint(&mut app);
+    assert!(
+        app.hits
+            .commit
+            .iter()
+            .all(|(_, t)| !matches!(t, CommitTarget::Group(_)))
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}

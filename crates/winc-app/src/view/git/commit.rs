@@ -111,7 +111,8 @@ pub(in crate::view) fn draw_commit(app: &mut App, frame: &mut Frame<'_>) -> Opti
             draw_sections(app, frame, parts.list, block);
             draw_other_rows(app, frame, parts.list, block, &mut hits);
         }
-        (Some(status), _) if !status.entries.is_empty() => {
+        // 没有更改时自定义的更改列表也列着（空的），可以改名、删除。
+        (Some(status), _) if !status.entries.is_empty() || app.git.commit.lists_shown() => {
             draw_list(app, frame, &parts, status, &mut hits);
         }
         // 当前仓库没有更改而其他仓库有内容可列：不画空状态，列出其他仓库。
