@@ -146,12 +146,27 @@ fn empty_change_lists_stay_listed_in_a_clean_repository() {
     // 提交掉全部更改：仓库干净了，列表的标题行还在，可以改名、删除。
     git_in(&root, &["add", "-A"]);
     git_in(&root, &["commit", "-q", "-m", "all"]);
+    // 领先上游一个提交：空状态里有「推送」。
+    let remote = [
+        "remote",
+        "add",
+        "origin",
+        "https://example.invalid/repo.git",
+    ];
+    git_in(&root, &remote);
+    git_in(&root, &["update-ref", "refs/remotes/origin/main", "HEAD~1"]);
+    git_in(&root, &["branch", "-q", "--set-upstream-to=origin/main"]);
     app.git_refresh();
     assert!(app.git.status.as_ref().unwrap().entries.is_empty());
     paint(&mut app);
     let (band, _) = *(app.hits.commit.iter())
         .find(|(_, t)| *t == CommitTarget::Group(CommitGroup::List(0)))
         .expect("the empty list has a header row");
+    // 列表下面照常是空状态里下一步的按钮。
+    let (next, _) = *(app.hits.commit.iter())
+        .find(|(_, t)| *t == CommitTarget::NextStep)
+        .expect("the next step stays under the empty lists");
+    assert!(next.y >= band.bottom());
     right_click(&mut app, (band.x + 60.0, band.y + band.h / 2.0));
     app.run_menu_command(MenuCommand::CommitDeleteList);
     paint(&mut app);

@@ -114,6 +114,15 @@ pub(in crate::view) fn draw_commit(app: &mut App, frame: &mut Frame<'_>) -> Opti
         // 没有更改时自定义的更改列表也列着（空的），可以改名、删除。
         (Some(status), _) if !status.entries.is_empty() || app.git.commit.lists_shown() => {
             draw_list(app, frame, &parts, status, &mut hits);
+            // 只有空的更改列表时，下面照常是空状态和下一步（推送、拉取或发布）的按钮。
+            if status.entries.is_empty() && app.commit_other_rows().is_empty() {
+                let block = app.commit_block_len() as f32 * COMMIT_ROW;
+                let block = (block - drawn_scroll(app.git.commit.scroll)).clamp(0.0, parts.list.h);
+                let mut below = parts;
+                below.list.y += block;
+                below.list.h -= block;
+                draw_empty(app, frame, &below, &mut hits);
+            }
         }
         // 当前仓库没有更改而其他仓库有内容可列：不画空状态，列出其他仓库。
         (Some(_), _) if !app.commit_other_rows().is_empty() => {
