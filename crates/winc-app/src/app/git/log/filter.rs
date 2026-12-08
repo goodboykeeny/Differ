@@ -226,16 +226,22 @@ impl App {
 
     /// 打开文件 `path` 的历史标签；`lines` 是只看的行范围（见 [`LogQuery::lines`]）。
     fn open_history(&mut self, path: &Path, lines: Option<(usize, usize)>) {
-        if self.git.root.is_none() {
-            self.flash(t!("git-not-a-repository"));
-            return;
-        }
-        // 文件所在的仓库不一定是当前仓库；路径可能经过符号链接（macOS 的 `/var` 就是
-        // `/private/var`），先按真实路径找。
-        let real = winc_config::files::canonicalize(path).ok();
-        let found = real.and_then(|real| self.repository_of(&real));
-        let Some((root, path)) = found.or_else(|| self.repository_of(path)) else {
-            self.flash(t!("git-file-outside-repository"));
+        // 文件所在的仓库不一定是当前仓库。按原样的路径先找：跟踪着的符号链接看的是链接自己的
+        // 历史，不是它指向的文件的。
+        let found = self.repository_of(path).and_then(|(root, path)| {
+            // 另一个仓库的根目录（子模块）：它的历史记在包含它的那个仓库里。
+            if path != root || self.git.root.as_ref() == Some(&root) {
+                return Some((root, path));
+            }
+            let (outer, _) = self.repository_of(path.parent()?)?;
+            Some((outer, path))
+        });
+        let Some((root, path)) = found else {
+            let known = self.git.root.is_some() || !self.git.repositories.is_empty();
+            self.flash(match known {
+                true => t!("git-file-outside-repository"),
+                false => t!("git-not-a-repository"),
+            });
             return;
         };
         let title = match lines {
