@@ -19,15 +19,18 @@ export function msiVersion(version) {
   return `${core}.${revision}`;
 }
 
-// The update channel served by winc.si. Packages and appcasts are deployed under its URL; a
-// prerelease version (with "-", such as 1.2.0-beta.1) goes to the beta channel.
-export const channelOf = (version) => version.includes("-") ? "beta" : "stable";
-export const channelBase = (version) => `https://winc.si/releases${channelOf(version) === "beta" ? "/beta" : ""}`;
+// Updates are served from the repository's GitHub Releases. The app reads its appcast from the
+// newest release that is not a prerelease, and each appcast lists the files of its own release.
+// Prerelease builds read the same appcast, so they move to the next stable release.
+const repository = () => process.env.GITHUB_REPOSITORY || "goodboykeeny/Differ";
+export const channelOf = () => "stable";
+export const channelBase = () => `https://github.com/${repository()}/releases/latest/download`;
+export const downloadBase = (version) => `https://github.com/${repository()}/releases/download/v${version}`;
 
 function releaseConfig({ version, thumbprint, key }) {
   if (thumbprint && !/^[0-9A-Fa-f]{40}$/.test(thumbprint)) throw new Error("--thumbprint must be a 40-digit SHA-1 certificate thumbprint");
   return {
-    version, channel: channelOf(version), productName: "winc", identifier: "com.deeix.winc",
+    version, channel: channelOf(version), productName: "Differ", identifier: "io.github.goodboykeeny.differ",
     msiVersion: msiVersion(version), certificateThumbprint: thumbprint?.toUpperCase() ?? "",
     updateChannels: `${channelOf(version)}=${channelBase(version)}`, updatePublicKey: publicKey(key),
   };

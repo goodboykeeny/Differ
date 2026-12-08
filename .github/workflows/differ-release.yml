@@ -7,8 +7,10 @@ name: Differ Release
 # - A push to a `release/**` branch builds and verifies the same packages without publishing; they
 #   stay on the run as artifacts.
 #
-# The packages are not signed with a Developer ID or a Windows certificate and carry no update
-# feed: the app is ad-hoc signed on macOS and does not check for updates.
+# The packages are not signed with a Developer ID or a Windows certificate; the app is ad-hoc signed
+# on macOS. In-app updates are signed with the repository secret DIFFER_UPDATE_PRIVATE_KEY: each
+# release carries one signed appcast per platform, which installed copies read from the latest
+# release (see release/README.md).
 
 on:
   push:
@@ -50,6 +52,10 @@ jobs:
         with:
           target: ${{ matrix.target }}
           source-sha: ${{ github.sha }}
+      - name: Configure updates
+        env:
+          WINC_UPDATE_PRIVATE_KEY: ${{ secrets.DIFFER_UPDATE_PRIVATE_KEY }}
+        run: bash release/common/configure-updates.sh
       - name: Compile
         run: cargo build --release --locked --target "$TARGET" -p winc -p winc-pty
       # The remote server runs on Linux hosts whatever system this package is for.
@@ -60,7 +66,7 @@ jobs:
       - name: Package dmg
         run: |
           version="$(node release/common/version.mjs)"
-          dmg="$RUNNER_TEMP/release-assets/Differ-$version-macos-$ARCH.dmg"
+          dmg="$PWD/target/$TARGET/release/bundle/dmg/Differ-$version-macos-$ARCH.dmg"
           cargo xtask dmg --app "target/$TARGET/release/bundle/Differ.app" --output "$dmg"
           echo "DMG=$dmg" >> "$GITHUB_ENV"
       - name: Verify dmg
@@ -80,10 +86,25 @@ jobs:
           done
           [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" == "$version" ]]
           [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist")" == io.github.goodboykeeny.differ ]]
+          # The app reads this architecture's appcast and trusts the build's update key.
+          feed="https://github.com/$GITHUB_REPOSITORY/releases/latest/download/appcast-macos-${TARGET%%-*}.xml"
+          feed="${feed/aarch64/arm64}"
+          [[ "$(/usr/libexec/PlistBuddy -c 'Print :SUFeedURL' "$app/Contents/Info.plist")" == "$feed" ]]
+          [[ "$(/usr/libexec/PlistBuddy -c 'Print :WincUpdateFeeds:0' "$app/Contents/Info.plist")" == "$feed" ]]
+          [[ "$(/usr/libexec/PlistBuddy -c 'Print :SUPublicEDKey' "$app/Contents/Info.plist")" == "$WINC_UPDATE_PUBLIC_KEY" ]]
+          [[ -d "$app/Contents/Frameworks/Sparkle.framework" ]]
           # Intel programs run under Rosetta on this runner when it is installed; skip otherwise.
           if [[ "$ARCH" == arm64 ]] || arch -x86_64 /usr/bin/true 2>/dev/null; then
             "$app/Contents/MacOS/differ" --version | grep -F "$version"
           fi
+      - name: Sign the update feed
+        env:
+          WINC_UPDATE_PRIVATE_KEY: ${{ secrets.DIFFER_UPDATE_PRIVATE_KEY || env.THROWAWAY_UPDATE_KEY }}
+        run: bash release/macos/package.sh appcast "$TARGET"
+      - name: Stage release assets
+        run: |
+          node release/common/collect-assets.mjs --platform "macos-$ARCH" \
+            --bundle "target/$TARGET/release/bundle" --out "$RUNNER_TEMP/release-assets"
       - uses: actions/upload-artifact@v7
         with:
           name: release-assets-macos-${{ matrix.arch }}
@@ -106,6 +127,10 @@ jobs:
         with:
           target: ${{ env.TARGET }}
           source-sha: ${{ github.sha }}
+      - name: Configure updates
+        env:
+          WINC_UPDATE_PRIVATE_KEY: ${{ secrets.DIFFER_UPDATE_PRIVATE_KEY }}
+        run: bash release/common/configure-updates.sh
       - name: Compile
         run: |
           cargo build --release --locked --target "$TARGET" -p winc -p winc-pty
@@ -136,12 +161,17 @@ jobs:
       - name: Verify installers
         shell: pwsh
         run: ./release/windows/verify.ps1 -Target $env:TARGET
+      # The test checks the appcast and both installers with the app's own verification code.
+      - name: Sign the update feed
+        env:
+          WINC_UPDATE_PRIVATE_KEY: ${{ secrets.DIFFER_UPDATE_PRIVATE_KEY || env.THROWAWAY_UPDATE_KEY }}
+        run: |
+          node release/common/sign-updates.mjs --platform windows-x64 --bundle "target/$TARGET/release/bundle"
+          cargo test --locked -p winc-app updates::tests::release_appcast_matches_packages -- --ignored
       - name: Stage release assets
         run: |
-          mkdir -p "$RUNNER_TEMP/release-assets"
-          bundle="target/$TARGET/release/bundle"
-          cp "$bundle"/nsis/Differ-*-setup.exe "$bundle"/msi/Differ-*.msi "$bundle"/portable/Differ-*-portable.zip \
-            "$RUNNER_TEMP/release-assets/"
+          node release/common/collect-assets.mjs --platform windows-x64 \
+            --bundle "target/$TARGET/release/bundle" --out "$RUNNER_TEMP/release-assets"
       - uses: actions/upload-artifact@v7
         with:
           name: release-assets-windows-x64
@@ -167,6 +197,7 @@ jobs:
       - name: Publish
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          WINC_UPDATE_PRIVATE_KEY: ${{ secrets.DIFFER_UPDATE_PRIVATE_KEY }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
@@ -176,8 +207,22 @@ jobs:
             echo "::error::tag $TAG does not match the VERSION file ($version)"
             exit 1
           fi
+          feeds=(appcast-macos-arm64.xml appcast-macos-x86_64.xml appcast-windows.xml)
+          # Every appcast must be signed with the repository's update key and list this version.
+          node --input-type=module - "${feeds[@]/#/release-assets/}" <<'CHECK'
+          import { readFileSync } from "node:fs";
+          import { publicKey, signingKey, verificationKey, verifyFeed } from "./release/common/update-signing.mjs";
+          import { downloadBase, version } from "./release/common/config.mjs";
+          const key = verificationKey(publicKey(signingKey()));
+          for (const file of process.argv.slice(2)) {
+            const feed = readFileSync(file);
+            if (!verifyFeed(feed, key)) throw new Error(`${file} is not signed with DIFFER_UPDATE_PRIVATE_KEY`);
+            if (!feed.includes(`url="${downloadBase(version())}/Differ-${encodeURIComponent(version())}-`)) throw new Error(`${file} does not list ${version()}`);
+          }
+          CHECK
           cd release-assets
           expected=(
+            "${feeds[@]}"
             "Differ-$version-macos-arm64.dmg"
             "Differ-$version-macos-x64.dmg"
             "Differ-$version-windows-x64-setup.exe"
@@ -196,6 +241,8 @@ jobs:
           | Windows x64, installer | \`Differ-$version-windows-x64-setup.exe\` |
           | Windows x64, MSI (all users) | \`Differ-$version-windows-x64.msi\` |
           | Windows x64, portable | \`Differ-$version-windows-x64-portable.zip\` |
+
+          Differ installed from the dmg, the installer or the MSI updates itself from this release on: it checks once a day, and on request from the About page of the settings (on macOS also from the app menu). Version 0.1.1 and earlier, and the portable zip, are updated by downloading the files below.
 
           The packages are not signed with an Apple Developer ID or a Windows certificate.
 
