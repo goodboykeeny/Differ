@@ -15,7 +15,7 @@ esac
 version="$(node release/common/version.mjs)"
 bundle="$root/target/$target/release/bundle"
 app="$bundle/macos/winc.app"
-release_stem="Winc-$version-macos-$arch"
+release_stem="Differ-$version-macos-$arch"
 dmg="$bundle/dmg/$release_stem.dmg"
 mode="${SIGNING_MODE:-adhoc}"
 workdir=""

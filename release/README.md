@@ -9,8 +9,8 @@ Differ's installers are built by `.github/workflows/differ-release.yml`:
   on the run as artifacts.
 
 The packages are named `Differ-<version>-…`. They are not signed with an Apple Developer ID or a
-Windows certificate (the macOS app is ad-hoc signed) and carry no update feed, so the app does not
-check for updates.
+Windows certificate (the macOS app is ad-hoc signed). Each release also carries the signed appcasts
+the app updates itself from; see "Differ update key" and "Update channel" below.
 
 The rest of this document describes the upstream Winc pipeline, which is kept for merges from
 upstream and only runs when dispatched by hand. Its Windows scripts (`release/windows/`) are shared
@@ -77,20 +77,27 @@ meaning. A complete external provider takes priority over local Apple credential
 configuration fails; with no Apple provider, packages are ad-hoc signed. Without a Windows
 certificate, installers are unsigned. Updater signatures remain mandatory on every platform.
 
-`WINC_UPDATE_PRIVATE_KEY` is a **Sparkle seed** that signs every update package and appcast. Store
-it in this repository's Secrets; it is never shared with other projects. With the pinned Sparkle
-tools, generate a dedicated Winc key and export it using
-`generate_keys --account com.deeix.winc`, followed by
-`generate_keys --account com.deeix.winc -x <private-key-file>`. Use the exported file's contents as
-the Secret; do not commit it. Older 96-byte Sparkle exports are rejected.
-Keep this key across releases: an installed application trusts the public key embedded in its build.
+## Differ update key
+
+`.github/workflows/differ-release.yml` signs every update package and appcast with the repository
+secret `DIFFER_UPDATE_PRIVATE_KEY`: a base64-encoded 32-byte Ed25519 seed (44 characters ending in
+`=`), dedicated to this repository. Generate one with
+
+```sh
+openssl rand -base64 32
+```
+
+and add it under Settings > Secrets and variables > Actions > New repository secret. Keep a copy
+somewhere safe and never change it: an installed application trusts the public key embedded in its
+build, so a release signed with another key cannot be installed by the copies already in use. A
+tag build fails when the secret is missing; other builds fall back to a throwaway key.
 
 The build derives `WINC_UPDATE_PUBLIC_KEY` from that seed and `WINC_UPDATE_CHANNELS` from the
-version (see below). Neither needs a repository Variable.
+repository (`release/common/configure-updates.sh`). Neither needs a repository Variable.
 
 ## Artifacts and updates
 
-| Platform | Release filenames, prefixed with `Winc-<version>-` |
+| Platform | Release filenames, prefixed with `Differ-<version>-` |
 | --- | --- |
 | macOS Apple silicon | `macos-arm64.dmg` |
 | macOS Intel | `macos-x64.dmg` |
@@ -113,20 +120,14 @@ portable zip are downloads only. Installs that cannot update themselves (deb, rp
 package, the portable zip) still read their platform's appcast and only notify: the update button
 opens the downloads page, or suggests `pacman -Syu` for the Arch package. `SHA256SUMS` covers the assets assembled before publication.
 
-### Update channel (winc.si)
+### Update channel (GitHub Releases)
 
-The workflows only produce these files; winc.si deploys them and serves the update channel. The
-contract between the two:
-
-| Version | Channel URL built into the app |
-| --- | --- |
-| Release, such as `1.2.0` | `https://winc.si/releases` |
-| Prerelease, such as `1.2.0-beta.1` | `https://winc.si/releases/beta` |
-
-The app reads `<channel URL>/appcast-<platform>.xml`, and each appcast's download URLs are
-`<channel URL>/<file name>`. To ship a version, deploy its appcasts and the files they list to that
-URL. Appcasts are signed, so winc.si must serve them unchanged. The channel URL is defined once,
-in `channelBase` in `release/common/config.mjs`.
+The Differ release workflow attaches the macOS and Windows appcasts to each GitHub Release. The app
+reads `https://github.com/<repository>/releases/latest/download/appcast-<platform>.xml`, which
+GitHub resolves to the newest release that is not a draft or a prerelease, and each appcast's
+download URLs are `https://github.com/<repository>/releases/download/v<version>/<file name>`.
+Publishing a release is therefore all it takes to offer it to installed copies. Both URLs are
+defined in `release/common/config.mjs`.
 
 The in-app release notes are not part of a channel. The app reads
 `https://winc.si/releases/notes/<language>.md` (`en.md`, `zh-cn.md`) when the user opens them;

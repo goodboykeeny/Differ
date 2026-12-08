@@ -368,6 +368,61 @@ fn repository_rows_offer_the_folder_menu_for_their_own_root() {
 }
 
 #[test]
+fn a_file_of_another_repository_offers_history_and_blame_in_the_editor_menu() {
+    let Some((mut app, a, b)) = two_repositories("git-history-other-repository", false) else {
+        return;
+    };
+    // 当前仓库是其中一个，打开另一个仓库里的文件。
+    let other = if app.git.root.as_deref() == Some(a.as_path()) {
+        b
+    } else {
+        a
+    };
+    assert_ne!(app.git.root.as_deref(), Some(other.as_path()));
+    app.open_path(&other.join("src/main.rs"));
+    paint(&mut app);
+    let id = app.editor.active().unwrap().id;
+    let target = crate::app::input::context_menu::MenuTarget::Editor(id);
+    app.open_context_menu(target, (0.0, 0.0));
+    let commands: Vec<MenuCommand> = menu_commands(&app).into_iter().map(|(c, _)| c).collect();
+    let history = MenuCommand::GitAction(Action::GitSelectionHistory);
+    assert!(commands.contains(&history), "{commands:?}");
+    assert!(commands.contains(&MenuCommand::ToggleBlame), "{commands:?}");
+    // 历史读的是文件所在的那个仓库。
+    app.run_menu_command(history);
+    assert!(app.log_active());
+    let view = app.editor.active().unwrap().log.as_deref().unwrap();
+    assert_eq!(view.root.as_deref(), Some(other.as_path()));
+    let _ = std::fs::remove_dir_all(other.parent().unwrap());
+}
+
+#[test]
+fn the_history_of_a_nested_repository_root_is_read_from_the_repository_around_it() {
+    let Some((mut app, a, b)) = two_repositories("git-history-nested-root", false) else {
+        return;
+    };
+    // `b` 像子模块那样在 `a` 里面：它的根目录的历史记在 `a` 里。
+    let inner = a.join("inner");
+    app.git.root = Some(a.clone());
+    app.git.repositories = vec![a.clone(), inner.clone()];
+    app.git_file_history(&inner);
+    let view = app.editor.active().unwrap().log.as_deref().unwrap();
+    assert_eq!(view.root.as_deref(), Some(a.as_path()));
+    assert_eq!(view.query.path.as_deref(), Some(inner.as_path()));
+    // 里面的文件仍然归里面的仓库。
+    app.git_file_history(&inner.join("src/main.rs"));
+    let view = app.editor.active().unwrap().log.as_deref().unwrap();
+    assert_eq!(view.root.as_deref(), Some(inner.as_path()));
+    // 没有选中的当前仓库、但文件在已知的仓库里时也能看历史。
+    app.git.root = None;
+    app.git.repositories = vec![b.clone()];
+    app.git_file_history(&b.join("src/main.rs"));
+    let view = app.editor.active().unwrap().log.as_deref().unwrap();
+    assert_eq!(view.root.as_deref(), Some(b.as_path()));
+    let _ = std::fs::remove_dir_all(a.parent().unwrap());
+}
+
+#[test]
 fn a_clean_current_repository_keeps_its_header_above_its_change_lists() {
     let Some((mut app, a, b)) = two_repositories("git-change-lists-clean-header", false) else {
         return;
