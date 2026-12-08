@@ -5,7 +5,7 @@
 use std::cell::RefCell;
 
 use super::app_menu::{Action, DELEGATE, add_method, app_delegate};
-use super::dialogs::{MenuIcon, add_separator, icon_image, menu_item, new_menu, pop_up};
+use super::dialogs::{MenuIcon, add_separator, menu_item, new_menu, pop_up, set_menu_icon};
 use super::files::{file_url, url_path};
 use super::*;
 
@@ -20,7 +20,7 @@ pub struct FolderItem {
     /// 是否为当前文件，或通往当前文件的那一层目录；是时显示勾选标记。
     pub checked: bool,
     /// 标题前面的图标（16 × 16 逻辑像素，和文件树同一套）；没有时为 `None`。
-    pub icon: Option<Image>,
+    pub icon: Option<Snapshot>,
 }
 
 /// 列出一个目录在菜单中的各项的函数：`None` 表示分隔线；两个参数依次为要列出的目录和当前
@@ -127,14 +127,9 @@ unsafe fn fill(menu: &AnyObject, dir: &Path) -> Option<Retained<AnyObject>> {
                     let () = msg_send![&*entry, setEnabled: false];
                 }
                 Some(path) => {
-                    let icon = item.icon.as_ref().and_then(|image| {
-                        icon_image(&MenuIcon {
-                            image,
-                            size: (16.0, 16.0),
-                        })
-                    });
-                    if let Some(icon) = icon {
-                        let () = msg_send![&*entry, setImage: &*icon];
+                    if let Some(image) = item.icon.as_ref() {
+                        let size = (16.0, 16.0);
+                        set_menu_icon(&entry, &MenuIcon { image, size });
                     }
                     if let Some(url) = file_url(path, item.is_dir) {
                         let () = msg_send![&*entry, setRepresentedObject: &*url];

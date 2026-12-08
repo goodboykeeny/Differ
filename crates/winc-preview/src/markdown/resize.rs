@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+use pulldown_cmark::{Event, Tag, TagEnd};
 
 use crate::convert::html_attr;
 
@@ -35,7 +35,8 @@ pub fn resize(
 /// 改写 `![alt](src "title")`：写宽度时改为 `<img>`，去掉大小时只去掉替代文字末尾的 `|W`。
 fn markdown(text: &str, width: Option<Width>) -> Option<(Range<usize>, String)> {
     let (mut alt, mut range, mut found) = (String::new(), 0..0, None);
-    for (event, at) in Parser::new_ext(text, super::options()).into_offset_iter() {
+    let input = super::emphasis::Input::new(text);
+    for (event, at) in input.events() {
         match event {
             Event::Start(Tag::Image {
                 dest_url, title, ..
@@ -100,25 +101,11 @@ fn img_tags(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
             if !lower[from..].starts_with(|c: char| c.is_whitespace() || c == '/' || c == '>') {
                 continue;
             }
-            let end = tag_end(text, from)?;
+            let end = super::html::tag_end(text, from)?;
             from = end;
             return Some(at..end);
         }
     })
-}
-
-/// 返回从 `from` 起引号之外第一个 `>` 之后的位置。
-fn tag_end(text: &str, from: usize) -> Option<usize> {
-    let mut quote = None;
-    for (i, c) in text[from..].char_indices() {
-        match (quote, c) {
-            (None, '"' | '\'') => quote = Some(c),
-            (Some(q), c) if c == q => quote = None,
-            (None, '>') => return Some(from + i + 1),
-            _ => {}
-        }
-    }
-    None
 }
 
 /// 改写 `<img>` 标签 `text[tag]`：去掉 `width`、`height` 属性和 `style` 中的大小，写宽度时
@@ -283,8 +270,10 @@ fn image_markdown(alt: &str, src: &str, title: Option<&str>) -> String {
 /// 取出替代文字末尾的尺寸（`|300`、`|300x200`），并从替代文字中去掉。
 pub(super) fn alt_size(image: &mut super::Image) {
     if let Some((alt, w, h)) = split_alt_size(&image.alt) {
-        image.width = Some(super::Length::Px(w));
-        image.height = h;
+        // 与 HTML 中写明的长度使用同一上限。
+        let max = super::html::MAX_PIXELS as u32;
+        image.width = Some(super::Length::Px(w.min(max)));
+        image.height = h.map(|h| h.min(max));
         image.alt = alt.to_owned();
     }
 }

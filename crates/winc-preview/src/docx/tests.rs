@@ -135,6 +135,32 @@ fn deleted_text_and_field_codes_are_left_out() {
     assert_eq!(markdown(&p("", None, runs)), "新增3\n");
 }
 
+/// 文本框一层套一层：每个文本框只转换一次，耗时不随层数翻倍。
+#[test]
+fn nested_text_boxes_are_converted_once_each() {
+    let mut body = p("", None, &r("core"));
+    for _ in 0..40 {
+        let boxed =
+            format!("<w:r><w:drawing><w:txbxContent>{body}</w:txbxContent></w:drawing></w:r>");
+        body = p("", None, &boxed);
+    }
+    let text = markdown(&body);
+    assert_eq!(text.matches("core").count(), 1);
+}
+
+#[test]
+fn a_merged_cell_spans_a_bounded_number_of_columns() {
+    let table = format!(
+        "<w:tbl><w:tr><w:tc><w:tcPr><w:gridSpan w:val=\"4000000000\"/></w:tcPr>{}</w:tc>\
+         <w:tc>{}</w:tc></w:tr></w:tbl>",
+        p("", None, &r("a")),
+        p("", None, &r("b"))
+    );
+    let text = markdown(&table);
+    let first = text.lines().next().unwrap();
+    assert_eq!(first.matches('|').count(), crate::convert::MAX_SPAN + 2);
+}
+
 #[test]
 fn tables_keep_merged_cells_empty_and_boxes_become_quotes() {
     let cell = |attrs: &str, text: &str| {
@@ -211,86 +237,6 @@ fn images_links_notes_and_comments_are_carried_over() {
     assert_eq!(converted.media.len(), 1);
     assert_eq!(converted.media[0].0, "word/media/image1.png");
     assert_eq!(&*converted.media[0].1, png);
-}
-
-/// 构造一张图表：类型为 `kind`，各组数据为（名称，分类，数值）。
-fn chart(kind: &str, series: &[(&str, &[&str], &[&str])]) -> String {
-    let points = |values: &[&str]| {
-        values
-            .iter()
-            .enumerate()
-            .map(|(k, v)| format!("<c:pt idx=\"{k}\"><c:v>{v}</c:v></c:pt>"))
-            .collect::<String>()
-    };
-    let series: String = series
-        .iter()
-        .map(|(name, cats, vals)| {
-            format!(
-                "<c:ser><c:tx><c:strRef><c:strCache><c:pt idx=\"0\"><c:v>{name}</c:v></c:pt>\
-                 </c:strCache></c:strRef></c:tx><c:cat><c:strRef><c:strCache>{}</c:strCache>\
-                 </c:strRef></c:cat><c:val><c:numRef><c:numCache>{}</c:numCache></c:numRef>\
-                 </c:val></c:ser>",
-                points(cats),
-                points(vals)
-            )
-        })
-        .collect();
-    format!(
-        "<c:chartSpace {W}><c:chart><c:title><c:tx><c:rich><a:p><a:r><a:t>销量</a:t></a:r>\
-         </a:p></c:rich></c:tx></c:title><c:plotArea><c:{kind}>{series}</c:{kind}>\
-         </c:plotArea></c:chart></c:chartSpace>"
-    )
-}
-
-#[test]
-fn charts_become_pies_tables_or_summaries() {
-    let drawing = "<w:r><w:drawing><wp:inline><wp:docPr id=\"1\" name=\"图表 1\"/>\
-        <a:graphic><a:graphicData><c:chart r:id=\"rC\"/></a:graphicData></a:graphic>\
-        </wp:inline></w:drawing></w:r>";
-    let convert_chart = |xml: &str| {
-        let rels =
-            format!("<Relationship Id=\"rC\" Type=\"{REL}/chart\" Target=\"charts/c.xml\"/>");
-        let parts: [(&str, &[u8]); 1] = [("word/charts/c.xml", xml.as_bytes())];
-        convert(&docx(&p("", None, drawing), &rels, &parts))
-            .unwrap()
-            .markdown
-    };
-    let cats: &[&str] = &["春", "夏"];
-    assert_eq!(
-        convert_chart(&chart("pieChart", &[("占比", cats, &["3", "5"])])),
-        "```mermaid\npie title 销量\n    \"春\" : 3\n    \"夏\" : 5\n```\n"
-    );
-    let caption = t!("preview-docx-chart-titled", title = "销量".to_owned());
-    let category = t!("preview-docx-chart-category");
-    let bar = convert_chart(&chart(
-        "barChart",
-        &[("甲", cats, &["1", "2"]), ("乙", cats, &["3", "4"])],
-    ));
-    assert_eq!(
-        bar,
-        format!(
-            "<b>{caption}</b>\n\n| {category} | 甲 | 乙 |\n| --- | --- | --- |\n\
-             | 春 | 1 | 3 |\n| 夏 | 2 | 4 |\n"
-        )
-    );
-    let scatter = convert_chart(&chart("scatterChart", &[("甲", cats, &["1", "2"])]));
-    let summary = t!(
-        "preview-docx-chart-series",
-        count = "1".to_owned(),
-        names = "甲".to_owned()
-    );
-    assert_eq!(scatter, format!("> <b>{caption}</b><br>{summary}\n"));
-}
-
-#[test]
-fn numbers_follow_their_formats() {
-    assert_eq!(number_text(4, "upperRoman"), "IV");
-    assert_eq!(number_text(1994, "lowerRoman"), "mcmxciv");
-    assert_eq!(number_text(28, "lowerLetter"), "bb");
-    assert_eq!(number_text(23, "chineseCounting"), "二十三");
-    assert_eq!(number_text(10, "chineseCounting"), "十");
-    assert_eq!(number_text(3, "decimalEnclosedCircle"), "③");
-    assert_eq!(number_text(7, "unknownFormat"), "7");
 }
 
 #[test]

@@ -2,9 +2,21 @@
 //! 读取与大文件、跨行匹配，以及替换后保持编码和换行符。
 
 use std::fs;
+use std::ops::{ControlFlow, Range};
+use std::path::MAIN_SEPARATOR;
+use std::sync::atomic::AtomicBool;
+
+use winc_core::Lines;
+use winc_search::text::decode;
+use winc_search::{LARGE_FILE, Options, for_each_line, looks_binary, search_file, search_lines};
 
 use super::*;
 use crate::test_util::scratch;
+
+/// 预览的长度上限（字符），见 `winc_search` 中截取预览的规则。
+const PREVIEW_CHARS: usize = 160;
+/// 读文件的缓冲容量上限（字节），见 `winc_search` 中按块读文件的规则。
+const BUFFER_MAX: usize = 1 << 20;
 
 fn write(dir: &Path, name: &str, text: &[u8]) {
     let path = dir.join(name);
@@ -109,41 +121,50 @@ fn finds_matches_and_respects_ignore_rules() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// 包含与排除的 glob 决定搜索和「全部替换」改动哪些文件。
 #[test]
 fn include_and_exclude_globs() {
     let dir = scratch("globs");
-    write(&dir, "src/a.rs", b"x\n");
-    write(&dir, "src/a.ts", b"x\n");
-    write(&dir, "src/deep/b.rs", b"x\n");
-    write(&dir, "web/src/c.ts", b"x\n");
-    write(&dir, "docs/d.md", b"x\n");
-
-    let with = |include: &str, exclude: &str| {
+    for name in [
+        "src/a.rs",
+        "src/a.ts",
+        "src/deep/b.rs",
+        "web/src/c.ts",
+        "docs/d.md",
+    ] {
+        write(&dir, name, b"x\n");
+    }
+    let mut cases = vec![
+        ("*.rs", "", vec!["src/a.rs", "src/deep/b.rs"]),
+        // 不含 `/` 的目录名在任意一级生效；以 `./` 开头的只从根目录起算。
+        (
+            "src",
+            "",
+            vec!["src/a.rs", "src/a.ts", "src/deep/b.rs", "web/src/c.ts"],
+        ),
+        ("./src", "", vec!["src/a.rs", "src/a.ts", "src/deep/b.rs"]),
+        ("src/deep, docs", "", vec!["docs/d.md", "src/deep/b.rs"]),
+        ("", "*.ts, docs", vec!["src/a.rs", "src/deep/b.rs"]),
+        ("src", "deep", vec!["src/a.rs", "src/a.ts", "web/src/c.ts"]),
+    ];
+    // Windows 上 `\` 与 `/` 同样分隔路径：从文件树「在目录中查找」时填入的就是这种写法。
+    if cfg!(windows) {
+        cases.push((r".\src\deep", "", vec!["src/deep/b.rs"]));
+        cases.push((
+            "",
+            r"src\deep, docs",
+            vec!["src/a.rs", "src/a.ts", "web/src/c.ts"],
+        ));
+    }
+    for (include, exclude, expected) in cases {
         let q = Query {
             include: include.into(),
             exclude: exclude.into(),
             ..query("x")
         };
-        files(&search(&dir, &q))
-            .into_iter()
-            .map(str::to_owned)
-            .collect::<Vec<_>>()
-    };
-
-    assert_eq!(with("*.rs", ""), ["src/a.rs", "src/deep/b.rs"]);
-    // 不含 `/` 的目录名在任意一级生效；以 `./` 开头的只从根目录起算。
-    assert_eq!(
-        with("src", ""),
-        ["src/a.rs", "src/a.ts", "src/deep/b.rs", "web/src/c.ts"]
-    );
-    assert_eq!(with("./src", ""), ["src/a.rs", "src/a.ts", "src/deep/b.rs"]);
-    assert_eq!(with("src/deep, docs", ""), ["docs/d.md", "src/deep/b.rs"]);
-    assert_eq!(with("", "*.ts, docs"), ["src/a.rs", "src/deep/b.rs"]);
-    assert_eq!(
-        with("src", "deep"),
-        ["src/a.rs", "src/a.ts", "web/src/c.ts"]
-    );
-
+        let found = search(&dir, &q);
+        assert_eq!(files(&found), expected, "{include:?} {exclude:?}");
+    }
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -529,7 +550,8 @@ fn reads_files_exactly_like_opening_them() {
 #[test]
 fn reading_in_chunks_finds_what_the_opened_file_shows() {
     let dir = scratch("chunks");
-    // 测试中每块只有 `CHUNK`（7）字节：`\r\n`、多字节字符、BOM 都会落在块的边界上。
+    // 按块读取搜出的与打开后的文档中搜出的相同。块很小、边界落在 `\r\n` 和多字节字符中间的情形
+    // 由 `winc_search` 自己的测试覆盖。
     let mut samples: Vec<(&str, Vec<u8>)> = vec![
         ("empty", Vec::new()),
         ("mixed", "中a\nb中\r\n中\rd中\n\n中中中中中中\r".into()),
@@ -568,7 +590,7 @@ fn reading_in_chunks_finds_what_the_opened_file_shows() {
     while large.len() as u64 <= LARGE_FILE {
         large.extend_from_slice(&filler);
     }
-    large.extend_from_slice(&[&b"z\r\n"[..], "中\rz\n中".as_bytes(), b"\xC3z\xE4\xB8"].concat());
+    large.extend_from_slice(&[&b"z\r\n"[..], "中\rz\n中中".as_bytes(), b"\xC3z\xE4\xB8"].concat());
     samples.push(("large", large));
 
     let options = Options {
@@ -596,20 +618,20 @@ fn reading_in_chunks_finds_what_the_opened_file_shows() {
         r"\s*中",
         r"[^a]z",
     ];
+    let large_patterns = ["z$", "中", r"\bz(?=中)", r"(中)\1"];
     for (name, bytes) in samples {
+        let patterns: &[&str] = if name == "large" {
+            &large_patterns
+        } else {
+            &patterns
+        };
         let path = dir.join(name);
         fs::write(&path, &bytes).unwrap();
         let doc = Document::open(DocumentId(1), path.clone()).unwrap();
         let text = doc.text();
-        let lines: Vec<String> = (0..text.line_count())
-            .map(|i| text.line_content(i).slice().to_string())
-            .collect();
-        // 大文件每块只有几个字节时搜一遍耗时较长，只取前两个模式。
-        let count = if name == "large" { 2 } else { patterns.len() };
-
-        for pattern in &patterns[..count] {
+        for &pattern in patterns {
             let matcher = Matcher::new(pattern, options).unwrap();
-            let (found, lossy) = search_disk(
+            let (found, lossy) = search_file(
                 &matcher,
                 &mut Vec::new(),
                 &path,
@@ -619,13 +641,10 @@ fn reading_in_chunks_finds_what_the_opened_file_shows() {
             .unwrap();
             let found: Vec<(usize, Range<usize>)> =
                 found.into_iter().map(|m| (m.line, m.cols)).collect();
-
-            let mut expected = Vec::new();
-            for (i, line) in lines.iter().enumerate() {
-                let mut out = Vec::new();
-                let _ = collect(&matcher, i, line, &mut out, usize::MAX);
-                expected.extend(out.into_iter().map(|m| (m.line, m.cols)));
-            }
+            let expected: Vec<(usize, Range<usize>)> = (search_lines(&matcher, text, usize::MAX)
+                .into_iter())
+            .map(|m| (m.line, m.cols))
+            .collect();
             assert_eq!(found, expected, "{name} {pattern}");
             assert_eq!(lossy, doc.encoding == crate::Encoding::Lossy, "{name}");
         }
@@ -759,19 +778,30 @@ fn lookaround_works_in_every_file_and_in_unsaved_ones() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// 跨文件替换按行号定位，分行规则须与打开后的文档一致：`\n`、`\r\n`、单独的 `\r` 分行，
+/// 其他 Unicode 换行符不分行。
 #[test]
 fn splits_lines_like_the_rope() {
-    let text = "a\nb\r\nc\rd\u{2028}e\u{85}f\x0Bg";
-    let mut lines = Vec::new();
-    let _ = for_each_line(text, 0, true, |i, line| {
-        lines.push((i, line.to_owned()));
-        ControlFlow::Continue(())
-    });
-    let rope = Rope::from_str(text);
-    assert_eq!(lines.len(), rope.line_count());
-
-    for (i, line) in lines {
-        assert_eq!(line, rope.line_content(i).slice().to_string());
+    for text in [
+        "",
+        "a\n",
+        "a\nb\r\nc\rd",
+        "a\r",
+        "a\r\n\r\n",
+        "a\r\rb",
+        "d\u{2028}e\u{85}f\x0Bg\x0Ch",
+    ] {
+        let mut lines = Vec::new();
+        let _ = for_each_line(text, 0, true, |i, line| {
+            lines.push((i, line.to_owned()));
+            ControlFlow::Continue(())
+        });
+        let rope = Rope::from_str(text);
+        assert_eq!(lines.len(), rope.line_count(), "{text:?}");
+        for (i, line) in lines {
+            let expected = rope.line_content(i).slice().to_string();
+            assert_eq!(line, expected, "{text:?} line {i}");
+        }
     }
 }
 
@@ -929,10 +959,11 @@ fn required_text_does_not_change_the_results() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// 远端主机上的目录：要搜索的文件由远端的一条命令给出，匹配和结果与本机相同。
+/// 远端主机上的目录由远端搜索，只传回结果：一次搜索只有一个请求，文件不经连接读取；匹配和
+/// 结果与本机搜索的相同，有未保存修改的文件按内存中的内容搜索。
 #[cfg(unix)]
 #[test]
-fn folders_on_a_remote_host_are_searched_through_the_connection() {
+fn folders_on_a_remote_host_are_searched_on_the_host() {
     use std::os::unix::ffi::OsStrExt;
     use winc_backend::remote;
 
@@ -955,26 +986,18 @@ fn folders_on_a_remote_host_are_searched_through_the_connection() {
         found.sort();
         found
     };
-    let trips = |q: &Query| {
-        let before = remote::requests(&target);
-        let found = names(q);
-        (found, remote::requests(&target) - before)
-    };
 
-    // 不是仓库：没有忽略规则，只跳过文件树中不显示的名字。按字面查找时远端先筛出含有它的
-    // 文件，只读取这些文件：一次列出（`git` 不可用再加一次），每个候选文件一次。
+    // 不是仓库：没有忽略规则，只跳过文件树中不显示的名字。
     let all = [
         "dist/out.js",
         "docs/guide.md",
         "node_modules/pkg/index.js",
         "src/main.rs",
     ];
-    let (found, requests) = trips(&query("needle"));
-    assert_eq!(found, all);
-    assert_eq!(requests, 2 + 4);
+    let before = remote::requests(&target);
+    assert_eq!(names(&query("needle")), all);
+    assert_eq!(remote::requests(&target) - before, 1);
     // 匹配的位置与本机搜索的相同。
-    let here = search(&local, &query("needle"));
-    let there = search(&root, &query("needle"));
     let matches = |found: &ProjectSearch| -> Vec<(String, Vec<LineMatch>)> {
         let mut all: Vec<_> = (found.results.iter())
             .map(|file| (file.relative.clone(), file.matches.clone()))
@@ -982,9 +1005,16 @@ fn folders_on_a_remote_host_are_searched_through_the_connection() {
         all.sort_by(|a, b| a.0.cmp(&b.0));
         all
     };
-    assert_eq!(matches(&here), matches(&there));
+    let there = search(&root, &query("needle"));
+    assert_eq!(matches(&search(&local, &query("needle"))), matches(&there));
+    assert!(
+        there
+            .results
+            .iter()
+            .all(|file| file.path.starts_with(&root))
+    );
 
-    // 区分大小写、全字、包含与排除照常生效。
+    // 区分大小写、包含与排除、没有共同文字的正则、不区分大小写的非 ASCII 文字。
     let exact = Query {
         case_sensitive: true,
         ..query("NEEDLE")
@@ -996,14 +1026,35 @@ fn folders_on_a_remote_host_are_searched_through_the_connection() {
         ..query("needle")
     };
     assert_eq!(names(&filtered), ["src/main.rs"]);
-    // 正则、不区分大小写的非 ASCII 文字：远端不筛选，全部文件都读取后匹配。
     let regex = Query {
         regex: true,
-        ..query("n[e]+dle = \\d")
+        ..query("n[e]+dle = \\d|nothing")
     };
-    assert_eq!(names(&regex), ["src/main.rs"]);
+    assert_eq!(names(&regex), ["src/main.rs", "src/other.rs"]);
     assert_eq!(names(&query("ünïCODE")), ["docs/guide.md"]);
     assert!(names(&query("no such text anywhere")).is_empty());
+
+    // 有未保存修改的文件：按内存中的内容搜索，不读远端磁盘上的。
+    let other = winc_backend::join(&root, "src/other.rs");
+    let main = winc_backend::join(&root, "src/main.rs");
+    let dirty = vec![
+        (other, Rope::from_str("a needle\n")),
+        (main, Rope::from_str("nothing\n")),
+    ];
+    let mut edited = ProjectSearch::default();
+    edited.start(&root, &query("needle"), dirty, || {});
+    edited.wait();
+    let mut found: Vec<&str> = files(&edited);
+    found.sort_unstable();
+    assert_eq!(
+        found,
+        [
+            "dist/out.js",
+            "docs/guide.md",
+            "node_modules/pkg/index.js",
+            "src/other.rs"
+        ]
+    );
 
     // 是仓库：遵守忽略规则，要求时也搜索被忽略的文件。
     write(&local, ".gitignore", b"dist/\nnode_modules/\n");
@@ -1012,15 +1063,18 @@ fn folders_on_a_remote_host_are_searched_through_the_connection() {
         .current_dir(&local)
         .status();
     if git.is_ok_and(|status| status.success()) {
-        let (found, requests) = trips(&query("needle"));
-        assert_eq!(found, ["docs/guide.md", "src/main.rs"]);
-        assert_eq!(requests, 1 + 2);
+        assert_eq!(names(&query("needle")), ["docs/guide.md", "src/main.rs"]);
         let ignored = Query {
             include_ignored: true,
             ..query("needle")
         };
         assert_eq!(names(&ignored), all);
-        assert_eq!(names(&regex), ["src/main.rs"]);
+        // 「包含」不会让被忽略的文件重新出现。
+        let included = Query {
+            include: "*.js".to_owned(),
+            ..query("needle")
+        };
+        assert!(names(&included).is_empty());
     }
     remote::disconnect(&target);
     let _ = std::fs::remove_dir_all(&local);
@@ -1087,9 +1141,141 @@ fn dependency_folders_are_found_two_levels_down() {
     ] {
         fs::create_dir_all(dir.join(sub)).unwrap();
     }
-    let found = walk::dependency_folders(&dir);
+    let found = winc_search::dependency_folders(&dir);
     assert_eq!(found, [dir.join(".venv"), dir.join("node_modules")]);
-    let nested = walk::dependency_folders(&dir.join("packages"));
+    let nested = winc_search::dependency_folders(&dir.join("packages"));
     assert_eq!(nested, [dir.join("packages/app/node_modules")]);
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// `.properties` 中的 `\uXXXX` 转义按显示的字符查找，替换后写回转义。
+#[test]
+fn properties_escapes_are_searched_as_characters() {
+    let dir = scratch("properties-escapes");
+    write(
+        &dir,
+        "zh.properties",
+        b"hi=\\u4F60\\u597D\nbye=\\u518D\\u89C1\n",
+    );
+    let found = search(&dir, &query("你好"));
+    assert_eq!(files(&found), ["zh.properties"]);
+    let file = &found.results[0];
+    assert_eq!(file.matches[0].line, 0);
+    assert_eq!(file.matches[0].preview, "hi=你好");
+    assert_eq!(
+        replace_in_file(&file.path, &query("你好"), "您好", &file.matches),
+        Ok(1)
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("zh.properties")).unwrap(),
+        "hi=\\u60A8\\u597D\nbye=\\u518D\\u89C1\n"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// 只在打开的文件中搜索：只搜给出的文件（未保存的按内存中的内容，被忽略的也搜），按「包含」
+/// 「排除」过滤；未命名的文档按内存中的内容搜索，以名字显示、以键区分，「包含」不为空时不搜。
+#[test]
+fn open_files_and_untitled_documents_are_searched_alone() {
+    let dir = scratch("open-only");
+    write(&dir, ".gitignore", b"dist/\n");
+    write(&dir, "src/main.rs", b"needle\n");
+    write(&dir, "src/lib.rs", b"nothing here\n");
+    write(&dir, "dist/out.js", b"needle\n");
+    write(&dir, "notes.md", b"needle\n");
+    let open = vec![
+        (dir.join("src/main.rs"), None),
+        (
+            dir.join("src/lib.rs"),
+            Some(Rope::from_str("unsaved needle\n")),
+        ),
+        (dir.join("dist/out.js"), None),
+    ];
+    let untitled = vec![
+        Untitled {
+            id: DocumentId(7),
+            name: "untitled-2".into(),
+            text: Rope::from_str("first\nneedle in a draft\n"),
+        },
+        Untitled {
+            id: DocumentId(8),
+            name: "untitled-3".into(),
+            text: Rope::from_str("no match\n"),
+        },
+    ];
+    let run = |q: &Query| {
+        let mut search = ProjectSearch::default();
+        search.start_in_open(Some(&dir), q, open.clone(), untitled.clone(), || {});
+        search.wait();
+        search
+    };
+
+    let found = run(&query("needle"));
+    let names = files(&found);
+    assert_eq!(
+        names,
+        ["dist/out.js", "src/lib.rs", "src/main.rs", "untitled-2"]
+    );
+    let draft = found
+        .results
+        .iter()
+        .find(|f| f.relative == "untitled-2")
+        .unwrap();
+    assert_eq!(draft.path, untitled_key(DocumentId(7)));
+    assert_eq!(untitled_id(&draft.path), Some(DocumentId(7)));
+    assert_eq!(draft.matches[0].line, 1);
+    assert_eq!(found.total(), 4);
+
+    let rs = Query {
+        include: "*.rs".into(),
+        ..query("needle")
+    };
+    assert_eq!(files(&run(&rs)), ["src/lib.rs", "src/main.rs"]);
+    let no_dist = Query {
+        exclude: "dist".into(),
+        ..query("needle")
+    };
+    assert_eq!(
+        files(&run(&no_dist)),
+        ["src/lib.rs", "src/main.rs", "untitled-2"]
+    );
+
+    // 替换之后重新搜索一个未命名的文档：沿用它的名字，没有匹配时移出结果。
+    let mut found = run(&query("needle"));
+    let key = untitled_key(DocumentId(7));
+    found.refresh_file(&key, Some(&Rope::from_str("needle\nneedle\n")));
+    let draft = found.results.iter().find(|f| f.path == key).unwrap();
+    assert_eq!(
+        (draft.relative.as_str(), draft.matches.len()),
+        ("untitled-2", 2)
+    );
+    found.refresh_file(&key, Some(&Rope::from_str("gone\n")));
+    assert!(found.results.iter().all(|f| f.path != key));
+
+    // 没有打开目录：文件以完整路径显示，「包含」「排除」同样生效。
+    let mut alone = ProjectSearch::default();
+    let rs = Query {
+        include: "*.rs".into(),
+        ..query("needle")
+    };
+    alone.start_in_open(None, &rs, open.clone(), Vec::new(), || {});
+    alone.wait();
+    let label =
+        |name: &str| crate::display_path(&dir.join(name), None).replace(MAIN_SEPARATOR, "/");
+    assert_eq!(files(&alone), [label("src/lib.rs"), label("src/main.rs")]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 未命名文档的键与文件路径互不混淆：键换回同一个文档，路径（含名字相同的文件）都不是键。
+#[test]
+fn untitled_keys_are_never_paths() {
+    let key = untitled_key(DocumentId(42));
+    assert_eq!(untitled_id(&key), Some(DocumentId(42)));
+    assert!(!key.is_absolute());
+    assert_eq!(untitled_id(Path::new("untitled-42")), None);
+    assert_eq!(untitled_id(Path::new("/code/untitled-42")), None);
+    assert_eq!(
+        untitled_id(&untitled_key(DocumentId(0))),
+        Some(DocumentId(0))
+    );
 }

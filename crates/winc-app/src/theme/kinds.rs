@@ -32,6 +32,8 @@ const DART: [u32; 2] = [0x5CB8E6, 0x1A78A8];
 const JULIA: [u32; 2] = [0x7FA8D8, 0x3B6AA0];
 const C: [u32; 2] = [0x8FA6D6, 0x4A65A0];
 const DOTNET: [u32; 2] = [0x9B8BE0, 0x5A47B0];
+/// 项目文件的颜色：Winc 的蓝色。
+const PROJECT: [u32; 2] = [0x6FA3FF, 0x1769FC];
 /// 未识别的类型的颜色。
 const PLAIN: [u32; 2] = [0x9AA0AA, 0x6B707A];
 
@@ -174,6 +176,11 @@ fn document_kind(stem: &str) -> Option<(FileGlyph, [u32; 2])> {
     }
 }
 
+/// 返回语言 `language` 的类型记号和颜色：这种语言的文件用的那一个，纯文本用文本文件的。
+pub fn language_kind(language: &winc_syntax::Language) -> (FileGlyph, [u32; 2]) {
+    (language.file_name("a")).map_or_else(|| file_kind("a.txt"), |name| file_kind(&name))
+}
+
 /// 扩展名表认不出、编辑器能高亮的文件：按该语言的主扩展名配图标，没有时画 `Code`。编辑器新加
 /// 的语言不必在扩展名表中再登记一次。
 fn by_language(name: &str) -> Option<(FileGlyph, [u32; 2])> {
@@ -210,11 +217,11 @@ fn by_extension(ext: &str) -> Option<(FileGlyph, [u32; 2])> {
         "fs" | "fsx" | "vb" => (Code, DOTNET),
         "html" | "htm" | "xhtml" | "vue" | "svelte" | "astro" | "wxml" => (Code, ORANGE),
         // 生成 HTML 的模板。
-        "hbs" | "handlebars" | "mustache" | "ejs" | "pug" | "jade" | "njk" | "liquid" | "twig"
-        | "j2" | "jinja" | "jinja2" | "haml" | "slim" | "tmpl" | "tpl" | "gohtml" | "cshtml"
-        | "razor" => (Code, ORANGE),
+        "hbs" | "handlebars" | "mustache" | "ejs" | "pug" | "jade" | "njk" | "nunjucks"
+        | "liquid" | "twig" | "j2" | "jinja" | "jinja2" | "haml" | "slim" | "tmpl" | "tpl"
+        | "gohtml" | "cshtml" | "razor" => (Code, ORANGE),
         "xml" | "xsd" | "xsl" | "xslt" | "plist" | "props" | "targets" | "xib" | "storyboard"
-        | "wsdl" | "xaml" | "rss" | "atom" | "kml" | "gpx" | "manifest" | "xcscheme"
+        | "wsdl" | "xaml" | "axaml" | "rss" | "atom" | "kml" | "gpx" | "manifest" | "xcscheme"
         | "xcworkspacedata" => (Code, ORANGE),
         // 各生态中写成文件扩展名的项目与包的清单。
         "sln" | "csproj" | "fsproj" | "vbproj" | "nuspec" => (Package, DOTNET),
@@ -232,7 +239,7 @@ fn by_extension(ext: &str) -> Option<(FileGlyph, [u32; 2])> {
         "ex" | "exs" | "heex" | "erl" | "hrl" | "gleam" => (Code, PURPLE),
         "hs" | "lhs" | "elm" | "purs" | "ml" | "mli" | "re" | "res" => (Code, PURPLE),
         "clj" | "cljs" | "cljc" | "edn" | "lisp" | "el" | "scm" | "rkt" => (Code, GREEN),
-        "zig" | "nim" | "v" | "odin" | "d" => (Code, YELLOW),
+        "zig" | "jai" | "nim" | "odin" | "d" | "cj" => (Code, YELLOW),
         "pl" | "pm" | "tcl" | "awk" | "sed" => (Code, BLUE),
         "proto" | "thrift" | "capnp" | "fbs" => (Code, TEAL),
         "tf" | "tfvars" | "hcl" | "nix" | "dhall" | "bicep" => (Code, PURPLE),
@@ -244,27 +251,32 @@ fn by_extension(ext: &str) -> Option<(FileGlyph, [u32; 2])> {
         "pas" | "pp" | "dpr" | "lpr" | "cr" | "coffee" | "litcoffee" => (Code, YELLOW),
         "ada" | "adb" | "ads" => (Code, GREEN),
         "hx" => (Code, ORANGE),
-        "gd" | "gdshader" | "sv" | "svh" | "vhd" | "vhdl" => (Code, TEAL),
+        "gd" | "gdshader" | "v" | "vh" | "sv" | "svh" | "vhd" | "vhdl" | "dts" | "dtsi" => {
+            (Code, TEAL)
+        }
         // 用文字写的图：Mermaid、PlantUML、Graphviz、D2。
         "mmd" | "mermaid" | "puml" | "plantuml" | "dot" | "gv" | "d2" => (Code, TEAL),
 
         // 脚本。
         "sh" | "bash" | "zsh" | "fish" | "ksh" | "csh" | "bashrc" | "zshrc" | "profile"
-        | "bash_profile" | "zprofile" | "envrc" | "mk" | "cmake" | "just" | "nu" => (Shell, SHELL),
+        | "bash_profile" | "zprofile" | "envrc" | "mk" | "mak" | "cmake" | "just" | "nu" => {
+            (Shell, SHELL)
+        }
         "ps1" | "psm1" | "psd1" | "bat" | "cmd" | "vbs" | "vbe" | "wsf" => (Shell, BLUE),
         "applescript" | "scpt" | "ahk" => (Shell, GREY),
 
+        // 项目文件：Winc 及其他编辑器。
+        "winc-project" | "code-workspace" | "sublime-project" | "ipr" => (Project, PROJECT),
         // 配置和数据。
         "json" | "jsonc" | "json5" | "jsonl" | "ndjson" | "geojson" | "topojson" | "jsonld"
         | "har" | "webmanifest" => (Json, YELLOW),
         // 配置文件都是齿轮，按格式配色：先凭形状认出是配置文件，再凭颜色分辨具体格式。
         "yaml" | "yml" => (Config, RED),
         "toml" => (Config, TOML),
-        "ini" | "cfg" | "conf" | "config" | "properties" | "editorconfig" | "npmrc" | "yarnrc"
-        | "nvmrc" | "prettierrc" | "eslintrc" | "babelrc" | "browserslistrc" | "stylelintrc"
-        | "reg" | "desktop" | "service" | "xcconfig" | "cnf" | "htaccess" | "entitlements" => {
-            (Config, GREY)
-        }
+        "ini" | "tscn" | "tres" | "godot" | "cfg" | "conf" | "config" | "properties"
+        | "editorconfig" | "npmrc" | "yarnrc" | "nvmrc" | "prettierrc" | "eslintrc" | "babelrc"
+        | "browserslistrc" | "stylelintrc" | "reg" | "desktop" | "service" | "xcconfig" | "cnf"
+        | "htaccess" | "entitlements" => (Config, GREY),
         "env" => (Key, YELLOW),
         // 各种 `.xxxignore`：一行一个要忽略的路径。
         "keep" => (Data, DIM),
@@ -277,7 +289,8 @@ fn by_extension(ext: &str) -> Option<(FileGlyph, [u32; 2])> {
 
         // 文档。
         "md" | "markdown" | "mdx" | "qmd" => (Markdown, DOC),
-        "rst" | "adoc" | "asciidoc" | "org" | "tex" | "bib" | "typ" => (Text, DOC),
+        "tex" | "ltx" | "sty" | "cls" | "dtx" => (Letters("TEX"), GREEN),
+        "rst" | "adoc" | "asciidoc" | "org" | "bib" | "typ" => (Text, DOC),
         "txt" | "text" | "log" | "out" | "rtf" | "nfo" => (Text, GREY),
         "pdf" => (Text, RED),
         "doc" | "docx" | "pages" | "odt" | "epub" => (Text, BLUE),

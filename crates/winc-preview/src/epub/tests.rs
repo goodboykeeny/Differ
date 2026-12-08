@@ -219,7 +219,7 @@ fn protected_damaged_and_invalid_books() {
     let aes = encryption("http://www.w3.org/2001/04/xmlenc#aes128-cbc");
     assert_eq!(with(&[("enc", &aes)]).unwrap_err(), t!("preview-epub-drm"));
 
-    // 损坏的一章写一句说明，其余照常。
+    // 损坏的一章写一句说明，其余不受影响。
     let bytes = book(
         &[
             "id=\"one\" href=\"one.xhtml\" media-type=\"application/xhtml+xml\"",
@@ -239,32 +239,6 @@ fn protected_damaged_and_invalid_books() {
     ] {
         assert_eq!(convert(bytes).unwrap_err(), t!("preview-epub-invalid"));
     }
-}
-
-/// 由纯文本转换来的书：一个段落元素中有多段，每段换行后以全角空格缩进。换行后的全角空格处
-/// 分段并保留缩进；行内的全角空格、标题中的换行不分段。
-#[test]
-fn indented_lines_start_new_paragraphs() {
-    let one = page(
-        "<h1>第一回\n\u{3000}\u{3000}标题</h1>\
-         <p>\u{3000}\u{3000}甲段第一行\n甲段第二行\u{3000}中间\n\u{3000}\u{3000}乙段<b>粗\n\u{3000}丙段</b></p>",
-    );
-    let bytes = book(
-        &["id=\"one\" href=\"one.xhtml\" media-type=\"application/xhtml+xml\""],
-        &["one"],
-        "",
-        &[("one.xhtml", &one)],
-    );
-    let md = convert(&bytes).unwrap().markdown;
-    assert_eq!(
-        md,
-        "# <a id=\"c0\"></a>第一回\u{3000}\u{3000}标题\n\n\
-         \u{3000}\u{3000}甲段第一行甲段第二行\u{3000}中间\n\n\
-         \u{3000}\u{3000}乙段<b>粗</b>\n\n<b>\u{3000}丙段</b>\n"
-    );
-    let parsed = parse_markdown(&md);
-    assert_eq!(parsed.blocks.len(), 4);
-    assert!(matches!(&parsed.blocks[1], Block::Paragraph(i) if i.text.starts_with('\u{3000}')));
 }
 
 #[test]

@@ -1,9 +1,10 @@
 //! 未保存内容的备份：退出时无需逐个询问是否保存，下次启动时原样恢复；进程异常中止后也能找回。
 //!
 //! 每个目录（没有打开目录时为「空窗口」）的备份放在一个子目录里，每个文档一个文件：第一行是
-//! `MAGIC` 前缀加一行 JSON 头（对应的文件、磁盘文件的修改时间、选区、标签序号、保存用的编码和
-//! 行尾），其后是文档的全部内容（UTF-8）。同一目录被两个 winc 实例打开时，只有先启动的实例读取、
-//! 写入、删除该目录的备份，即同一时刻只允许一个实例处理同一目录（[`Backups::lock`]）。
+//! `MAGIC` 前缀加一行 JSON 头（对应的文件、磁盘文件的修改时间、选区、标签序号、保存用的编码、
+//! 行尾和选择的语言），其后是文档的全部内容（UTF-8）。同一目录被两个 winc 实例打开时，只有
+//! 先启动的实例读取、写入、删除该目录的备份，即同一时刻只允许一个实例处理同一目录
+//! （[`Backups::lock`]）。
 
 #![allow(
     clippy::disallowed_methods,
@@ -22,7 +23,7 @@ use winc_config::Json;
 use winc_core::Selection;
 use winc_core::text::LineEnding;
 
-use crate::{Document, Editor, Encoding};
+use crate::{Document, Editor, Encoding, LoadedFile, Opened};
 
 /// 备份文件第一行的前缀，用于识别文件是否由 winc 写出，以及格式版本（当前为 1）。
 const MAGIC: &str = "winc-backup 1 ";
@@ -102,6 +103,9 @@ pub struct Backup {
     pub encoding: Option<Encoding>,
     /// 备份时新输入的换行使用的行尾；缺失时为 `None`，沿用打开文件时识别出的行尾。
     pub line_ending: Option<LineEnding>,
+    /// 备份时经 [`Document::choose_language`] 指定的语言的 id；缺失或不认识时为 `None`，按文件名
+    /// 识别，未命名文档为纯文本。
+    pub language: Option<&'static str>,
 }
 
 impl Backups {
@@ -123,11 +127,10 @@ impl Backups {
 
     /// 独占该目录的备份；另一个 winc 实例已经占用，或无法创建锁文件时返回 `None`。
     ///
-    /// 后启动的实例也读取、删除备份时，会把先启动的实例仍在使用的备份当作上次遗留的内容恢复、保存后
-    /// 又删除，先启动的实例之后再异常中止时内容就无法找回，因此同一时刻只允许一个实例处理同一目录。
-    /// 加锁对象是目录旁边的 `<目录>.lock` 文件，使用建议锁且不删除该文件：删除后再创建时，两个进程
-    /// 可能各锁一个文件。文件系统不支持建议锁时视为加锁成功。取到锁后把本进程的编号写入锁文件，
-    /// 供 [`Self::lock_within`] 分辨占用者；写入失败不影响加锁。
+    /// 同一时刻只允许一个实例处理同一目录，否则后启动的实例会把先启动的实例仍在使用的备份当作
+    /// 遗留内容恢复并删除。加锁对象是目录旁边的 `<目录>.lock` 文件，使用建议锁且不删除该文件
+    /// （否则两个进程可能各锁一个文件）；文件系统不支持建议锁时视为加锁成功。取到锁后写入本进程
+    /// 的编号，供 [`Self::lock_within`] 分辨占用者；写入失败不影响加锁。
     pub fn lock(&self) -> Option<Lock> {
         let path = self.lock_path();
         if let Some(root) = path.parent() {
@@ -207,7 +210,7 @@ impl Backups {
     ///
     /// 正在预览的 SVG 仍然备份：预览只是暂时只读，内容仍然是用户未保存的修改。
     pub fn wanted(doc: &Document) -> bool {
-        doc.is_dirty() && doc.text_editable() && doc.title.is_none() && doc.text().rope().is_some()
+        doc.was_dirty() && doc.text_editable() && doc.title.is_none() && doc.text().rope().is_some()
     }
 
     /// 取 `doc` 当前内容的快照；`tab` 是文档当前的标签序号（从 0 起）。
@@ -217,11 +220,14 @@ impl Backups {
         if !Backups::wanted(doc) {
             return None;
         }
-        let rope = doc.text().rope()?.clone();
+        // 临时编辑（就地重命名）期间备份开始前的内容，光标换算到其中：临时修改在结束时撤回或另行
+        // 记录。
+        let rope = doc.rope_before_provisional()?;
+        let selection = doc.selection_before_provisional();
 
         let mut fields = vec![
-            ("anchor".to_owned(), number(doc.selection.anchor)),
-            ("head".to_owned(), number(doc.selection.head)),
+            ("anchor".to_owned(), number(selection.anchor)),
+            ("head".to_owned(), number(selection.head)),
             ("tab".to_owned(), number(tab)),
         ];
         if let Some(path) = &doc.path {
@@ -248,6 +254,9 @@ impl Backups {
             LineEnding::Cr => "cr",
         };
         fields.push(("eol".to_owned(), Json::String(eol.to_owned())));
+        if let Some(language) = doc.chosen_language() {
+            fields.push(("language".to_owned(), Json::String(language.id.to_owned())));
+        }
         let header = Json::Object(fields.into_iter().collect()).compact();
 
         Some(Snapshot {
@@ -298,6 +307,35 @@ impl Backup {
         let mut text = String::with_capacity(usize::try_from(len).unwrap_or(0));
         file.read_to_string(&mut text)?;
         Ok(text)
+    }
+}
+
+/// 恢复一个备份要从磁盘读的内容，由 [`Backup::read`] 读好，交给
+/// [`Editor::restore_backup_with`]。
+pub struct BackupRead {
+    /// 备份的正文。
+    text: String,
+    /// 对应的文件规范化后的路径和现在的内容；未命名的备份、文件已不存在时为 `None`。
+    file: Option<(PathBuf, Opened)>,
+}
+
+impl Backup {
+    /// 读出恢复这个备份要用的内容：正文，和对应的文件现在的内容。
+    ///
+    /// 耗时与两个文件的大小成正比，界面线程上交给后台线程调用。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`Backup::text`]；这时不读对应的文件。
+    pub fn read(&self) -> io::Result<BackupRead> {
+        let text = self.text()?;
+        let file = self.path.as_deref().filter(|path| path.exists());
+        let file = file.map(|path| {
+            let path = crate::canonical_path(path);
+            let opened = Document::read(&path, false, None, None);
+            (path, opened)
+        });
+        Ok(BackupRead { text, file })
     }
 }
 
@@ -356,7 +394,7 @@ impl Snapshot {
 
 /// 删除备份文件（文档已保存、已放弃或已关闭），所在目录变空时一并删除目录。
 ///
-/// 文件本来就不存在时同样返回成功。
+/// 文件原本就不存在时同样返回成功。
 ///
 /// # Errors
 ///
@@ -393,21 +431,49 @@ impl Editor {
     ///
     /// 对应的文件已打开时恢复到该标签；没有打开但磁盘上存在时先打开它；磁盘上已不存在时创建一个
     /// 只带路径的标签；未命名的备份新建一个标签。冲突指备份之后磁盘上的文件被其他程序修改过。
-    ///
-    /// 文件现在无法打开或只读（例如被替换成二进制文件）时，内容放进一个新的未命名标签，不会丢失；
-    /// 备份的正文读不出来（文件损坏、不是 UTF-8 文本）时不恢复，返回 `None`，备份文件保留不变。
+    /// 文件无法打开或只读时内容放进新的未命名标签；备份的正文读不出来时返回 `None`，备份文件
+    /// 保留不变。读磁盘就在调用的线程上进行，见 [`Editor::restore_backup_with`]。
     pub fn restore_backup(&mut self, backup: &Backup) -> Option<(usize, bool)> {
-        // 正文在这里才读，读完这一个备份就释放，不和其他备份的正文同时留在内存里。
-        let text = backup.text().ok()?;
-        let index = match &backup.path {
-            Some(path) if path.exists() => Some(self.open(path)),
-            Some(path) => {
+        // 读完这一个备份就恢复、释放，不和其他备份的内容同时留在内存里。
+        let read = backup.read().ok()?;
+        Some(self.restore_backup_with(backup, read))
+    }
+
+    /// 同 [`Editor::restore_backup`]，用已经读好的 `read`，不访问备份和对应的文件。
+    pub fn restore_backup_with(&mut self, backup: &Backup, read: BackupRead) -> (usize, bool) {
+        let BackupRead { text, file } = read;
+        let index = match (&backup.path, file) {
+            (Some(path), Some((canonical, opened))) => {
+                let index = self.open_tab(path);
+                let doc = &self.documents[index];
+                // 读的时候按默认的方式读；标签要按别的方式读（用户选了编码等）时就地重读。
+                let plain =
+                    !doc.reads_as_text() && !doc.reads_as_hex() && doc.chosen_encoding().is_none();
+                if plain {
+                    let (id, encoding) = (doc.id, None);
+                    // 后台读时按规范化的路径记下；经符号链接打开的目录中，标签用链接下的写法。
+                    let links = self.workspace.as_ref().map(crate::Workspace::links);
+                    let path = links.and_then(|links| links.logical(&canonical));
+                    // 已经读过的标签保留原样，读到的内容不用。
+                    self.finish_load(LoadedFile {
+                        id,
+                        path: path.unwrap_or(canonical),
+                        opened,
+                        encoding,
+                        new: false,
+                    });
+                }
+                // 读好之后文件换了位置（规范化的路径变了）时标签仍未读取：就地读。
+                self.load(index);
+                Some(index)
+            }
+            (Some(path), None) => {
                 let id = self.allocate_id();
                 self.documents
                     .push(Document::missing(id, path.clone(), backup.mtime));
                 Some(self.documents.len() - 1)
             }
-            None => None,
+            (None, _) => None,
         };
 
         if let Some(index) = index {
@@ -416,7 +482,7 @@ impl Editor {
                 doc.restore_unsaved(&text, backup.mtime, backup.selection, backup.conflict)
             {
                 restore_format(doc, backup);
-                return Some((index, conflict));
+                return (index, conflict);
             }
         }
 
@@ -424,19 +490,22 @@ impl Editor {
         let doc = &mut self.documents[index];
         doc.restore_unsaved(&text, None, backup.selection, false);
         restore_format(doc, backup);
-        Some((index, false))
+        (index, false)
     }
 }
 
-/// 把备份记下的编码和行尾设回 `doc`。
+/// 把备份记下的编码、行尾和语言设回 `doc`。
 ///
-/// 文档不能按记下的编码保存（大文件只能用 UTF-8）时保留文档自己的编码。
+/// 文档不能按记下的编码保存时保留文档自己的编码。
 fn restore_format(doc: &mut Document, backup: &Backup) {
     if let Some(encoding) = backup.encoding {
         doc.set_save_encoding(encoding);
     }
     if let Some(line_ending) = backup.line_ending {
         doc.line_ending = line_ending;
+    }
+    if let Some(language) = backup.language.and_then(winc_syntax::by_id) {
+        doc.choose_language(language);
     }
 }
 
@@ -496,6 +565,9 @@ fn read_header(file: &Path) -> Option<Backup> {
             Some("cr") => Some(LineEnding::Cr),
             _ => None,
         },
+        language: (header.get("language").and_then(Json::as_str))
+            .and_then(winc_syntax::by_id)
+            .map(|language| language.id),
     })
 }
 

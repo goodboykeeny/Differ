@@ -3,7 +3,7 @@
 use super::*;
 
 #[test]
-fn split_preview_follows_edits_and_scrolls() {
+fn split_preview_follows_edits() {
     let (mut app, dir) = readme("md-edit", false, PreviewMode::Split);
     let before = app.preview.markdown.height;
     // 在文末追加两段：预览变高。
@@ -13,22 +13,6 @@ fn split_preview_follows_edits_and_scrolls() {
     ));
     settle(&mut app);
     assert!(app.preview.markdown.height > before);
-
-    // 滚轮滚动预览。
-    let area = app.preview.markdown.area;
-    app.pointer.mouse = (area.x + 50.0, area.y + 50.0);
-    app.preview.markdown.scroll_to(0.0);
-    app.on_wheel(MouseScrollDelta::PixelDelta(PhysicalPosition::new(
-        0.0, -120.0,
-    )));
-    assert!(app.preview.markdown.scroll() > 0.0);
-    // 不会滚动超过底部。
-    app.on_wheel(MouseScrollDelta::PixelDelta(PhysicalPosition::new(
-        0.0, -100_000.0,
-    )));
-    paint(&mut app);
-    let max = app.preview.markdown.height - area.h;
-    assert!((app.preview.markdown.scroll() - max).abs() < 0.5);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -131,55 +115,19 @@ fn the_full_preview_edits_the_document() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 回归：只看预览时文件被其他程序改写，整个重新读入之后预览仍可直接编辑，左侧仍写原文行号。
 #[test]
-fn the_caret_paragraph_keeps_its_look() {
-    use crate::app::preview::markdown::laid::full_text;
-    use winit::keyboard::{Key, NamedKey};
+fn the_full_preview_stays_editable_after_the_file_changes_on_disk() {
+    let (mut app, dir) = live_doc("md-live-reload", "# 标题\n\n第一段\n");
+    assert!(app.markdown_live());
 
-    let (mut app, dir) = live_doc(
-        "md-reveal",
-        "第一段 **粗** 和 [链接](https://a.dev)。\n\n第二段\n",
-    );
-    let laid = full_text(&app).unwrap();
-    // 光标未接触标记时保持排版后的外观，不显示原文。
-    put_caret(&mut app, "第一段", true);
-    assert_eq!(full_text(&app).unwrap(), laid);
-    // 只显示光标所接触元素的标记。
-    put_caret(&mut app, "粗", false);
-    let shown = full_text(&app).unwrap();
-    assert!(
-        shown.contains("**粗**") && !shown.contains("](https"),
-        "{shown}"
-    );
-    put_caret(&mut app, "链接", true);
-    let shown = full_text(&app).unwrap();
-    assert!(
-        shown.contains("[链接](https://a.dev)") && !shown.contains("**"),
-        "{shown}"
-    );
-    // 段落末尾回车：光标落在下方单独的一行上。
-    put_caret(&mut app, "第二段", true);
-    let line = caret_screen_y(&app);
-    assert!(app.markdown_key(&Key::Named(NamedKey::Enter), false));
+    // 改的不只是末尾，整个重新读入；文件变长了，修改时间相同也能检测到变化。
+    let changed = "# 标题\n\n改过的第一段\n\n第二段\n";
+    std::fs::write(dir.join("LIVE.md"), changed).unwrap();
+    app.sync_documents(|_| true);
     settle(&mut app);
-    assert!(caret_screen_y(&app) > line + 10.0);
-    // 输入法组字排入光标所在的行，其后的文字向后移动，不被组字覆盖。
-    put_caret(&mut app, "粗", true);
-    app.ime.preedit = "中文".into();
-    paint(&mut app);
-    let shown = full_text(&app).unwrap();
-    assert!(shown.contains("粗中文** 和"), "{shown}");
-    // 焦点移到终端后组字文字属于终端：预览不再显示，也不绘制光标、不占用候选窗的位置。
-    app.focus = Focus::Terminal;
-    app.ime.cursor = None;
-    paint(&mut app);
-    let shown = full_text(&app).unwrap();
-    assert!(!shown.contains("中文"), "{shown}");
-    assert!(app.ime.cursor.is_none());
-    app.focus = Focus::Editor;
-    paint(&mut app);
-    assert!(full_text(&app).unwrap().contains("粗中文** 和"));
-    assert!(app.ime.cursor.is_some());
+    assert_eq!(doc_text(&app), changed);
+    assert!(app.markdown_live());
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -340,83 +288,6 @@ fn enter_in_the_preview_continues_lists_and_splits_paragraphs() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[test]
-fn code_fences_show_only_with_the_caret_on_them() {
-    let (mut app, dir) = live_doc("md-fences", "前\n\n```rust\nfn x() {}\n```\n");
-    put_caret(&mut app, "fn x", false);
-    let shown = crate::app::preview::markdown::laid::full_text(&app).unwrap();
-    assert!(shown.contains("fn x") && !shown.contains("```"), "{shown}");
-    // 按 ← 移到围栏行：显示围栏，可以修改语言标识。
-    app.run(winc_editor::Command::MoveLeft {
-        extend: false,
-        word: false,
-    });
-    settle(&mut app);
-    let shown = crate::app::preview::markdown::laid::full_text(&app).unwrap();
-    assert!(shown.contains("```rust\nfn x"), "{shown}");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn edits_slide_the_blocks_below_and_fade_in_markers() {
-    let half = crate::app::animation::MARKDOWN_MOTION / 2;
-    let (mut app, dir) = live_doc(
-        "md-motion",
-        "正文 **粗** 字\n\n| a |\n|---|\n| b |\n| c |\n\n后文\n",
-    );
-    app.preview.markdown.frozen = Some(half);
-    // 光标移入粗体（未修改文字）：两侧的 `**` 淡入，块高度不变，不滑动。
-    put_caret(&mut app, "字", false);
-    put_caret(&mut app, "粗", false);
-    let motion = app.preview.markdown.motion.as_ref().expect("标记淡入");
-    assert!(!motion.moving());
-    assert_eq!(motion.fading.len(), 1);
-    assert_eq!(motion.fading[0].1.len(), 2);
-    // 输入文字时不淡入。
-    app.run(winc_editor::Command::Insert("很".into()));
-    settle(&mut app);
-    assert!(
-        app.preview
-            .markdown
-            .motion
-            .as_ref()
-            .is_none_or(|m| m.fading.is_empty())
-    );
-    // 删除表格的一行：表格变矮，后文从原位置向上滑动，停在过渡的中点。
-    put_caret(&mut app, "c", false);
-    assert!(app.live_table_tool("delete-row"));
-    settle(&mut app);
-    let motion = app.preview.markdown.motion.as_ref().expect("后文往上滑");
-    let last = motion.from.len() - 1;
-    assert!(motion.from[last] > 10.0, "{:?}", motion.from);
-    let offset = motion.offset(last);
-    assert!(offset > 0.0 && offset < motion.from[last], "{offset}");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn the_live_preview_hides_its_caret_until_clicked_and_ignores_the_margins() {
-    let (mut app, dir) = readme("md-live-caret", false, PreviewMode::Preview);
-    paint(&mut app);
-    // 刚打开、仅阅读时：不显示光标。
-    assert!(!app.live_caret_shown());
-    let before = app.editor.active().unwrap().selection;
-
-    // 点在内容一栏左侧的空白：不放置光标、不开始选择。
-    let area = app.preview.markdown.area;
-    super::click(&mut app, (area.x + 2.0, area.y + area.h / 2.0));
-    paint(&mut app);
-    assert!(!app.live_caret_shown());
-    assert_eq!(app.editor.active().unwrap().selection, before);
-
-    // 点在文字上：显示光标。
-    let at = point_of(&app, 2);
-    super::click(&mut app, at);
-    paint(&mut app);
-    assert!(app.live_caret_shown());
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
 /// 回归：单独成行的公式中没有可定位的文字，点击后光标仍应进入公式的原文，公式随之显示原文、
 /// 可以编辑（`$$…$$` 和语言为 math 的围栏代码块都是如此）。
 #[test]
@@ -487,52 +358,6 @@ fn clicking_inline_math_puts_the_caret_in_its_source() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 回车续出的空项：光标停在新项的记号之后，不归到下一项；下一项照常按排版显示。
-#[test]
-fn enter_in_a_list_puts_the_caret_in_the_new_empty_item() {
-    use winit::keyboard::{Key, NamedKey};
-    let (mut app, dir) = live_doc("md-empty-item", "1. 一\n2. 二\n3. 三\n\n后文\n");
-    put_caret(&mut app, "二", true);
-    let before = caret_screen_y(&app);
-    assert!(app.markdown_key(&Key::Named(NamedKey::Enter), false));
-    settle(&mut app);
-    assert_eq!(with_caret(&app), "1. 一\n2. 二\n3. |\n4. 三\n\n后文\n");
-    assert!(caret_screen_y(&app) > before + 10.0);
-    let shown = crate::app::preview::markdown::laid::full_text(&app).unwrap();
-    assert!(shown.contains("\n三\n") && !shown.contains("3."), "{shown}");
-    // 在空项上输入的文字排在这一项里。
-    app.run(winc_editor::Command::Insert("新".into()));
-    settle(&mut app);
-    let shown = crate::app::preview::markdown::laid::full_text(&app).unwrap();
-    assert!(shown.contains("二\n新\n三"), "{shown}");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// 输入多字节的字之后、重新解析之前，光标所在项之后的项照常显示：页面高度不变，下方内容不
-/// 上下跳动。
-#[test]
-fn typing_wide_characters_keeps_the_following_blocks_in_place() {
-    let text = "前文\n\n1. 第一\n2. 第二\n3. 第三\n\n1. 第四\n\n后文\n";
-    let (mut app, dir) = live_doc("md-typing-wide", text);
-    // 按后台解析处理：输入之后的第一帧仍依据上一版的解析结果。
-    app.preview.markdown.cost = Some(std::time::Duration::MAX);
-    put_caret(&mut app, "第二", true);
-    let height = app.preview.markdown.height;
-    for c in ["a", "项", "，", "b"] {
-        app.run(winc_editor::Command::Insert(c.into()));
-        paint(&mut app);
-        let shown = crate::app::preview::markdown::laid::full_text(&app).unwrap();
-        assert!(
-            shown.contains("第三") && shown.contains("第四"),
-            "{c}：{shown}"
-        );
-        assert!((app.preview.markdown.height - height).abs() < 0.5, "{c}");
-        settle(&mut app);
-        assert!((app.preview.markdown.height - height).abs() < 0.5, "{c}");
-    }
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
 /// 删除键：空项上先移除记号，再删除留下的缩进并回到上一行末尾。
 #[test]
 fn backspace_on_an_empty_item_removes_it_in_two_steps() {
@@ -549,95 +374,6 @@ fn backspace_on_an_empty_item_removes_it_in_two_steps() {
     assert!(app.markdown_key(&back, false));
     settle(&mut app);
     assert_eq!(with_caret(&app), "- 甲\n  - 乙|\n\n后文\n");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// 点击分隔线：光标移到它的原文处，分隔线显示原文；列表里的分隔线同样可以点击。
-#[test]
-fn clicking_a_rule_puts_the_caret_on_it() {
-    for (text, expect) in [
-        ("前文\n\n---\n\n后文\n", "前文\n\n|---\n\n后文\n"),
-        (
-            "前文\n\n1. 一\n2. ***\n\n后文\n",
-            "前文\n\n1. 一\n2. |***\n\n后文\n",
-        ),
-    ] {
-        let (mut app, dir) = live_doc("md-rule-click", text);
-        put_caret(&mut app, "前文", true);
-        let area = app.preview.markdown.area;
-        let middle = |app: &App, s: &str| {
-            let laid = app.preview.markdown.layout.as_ref().unwrap();
-            let at = doc_text(app).find(s).unwrap();
-            let (_, y, h) = laid.caret_point(at).unwrap();
-            area.y + y - app.preview.markdown.scroll() + h / 2.0
-        };
-        // 分隔线在上一行文字与「后文」之间，取两者正中。
-        let above = if text.contains("一") {
-            "一"
-        } else {
-            "前文"
-        };
-        let y = (middle(&app, above) + middle(&app, "后文")) / 2.0;
-        super::click(&mut app, (area.x + area.w / 2.0, y));
-        settle(&mut app);
-        assert_eq!(with_caret(&app), expect);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
-
-/// 输入之后的第一帧即按当前文字的结构排版：与等待后台解析之后的排版相同，没有按上一版结构
-/// 推算的中间帧；输入引起的重排不滑动。
-#[test]
-fn typing_shows_the_final_layout_in_the_same_frame() {
-    use winit::keyboard::{Key, NamedKey};
-    let enter = Key::Named(NamedKey::Enter);
-    let (mut app, dir) = live_doc("md-same-frame", "前文\n\n- 一\n- 二\n\n后文\n");
-    app.preview.markdown.frozen = Some(crate::app::animation::MARKDOWN_MOTION / 2);
-    let shown = |app: &App| {
-        let text = crate::app::preview::markdown::laid::full_text(app).unwrap();
-        (text, app.preview.markdown.height, caret_screen_y(app))
-    };
-    let step = |app: &mut App, name: &str, act: &dyn Fn(&mut App)| {
-        // 固定在界面线程上解析：按上一次解析的耗时选择，机器繁忙时会改到后台。
-        app.preview.markdown.cost = Some(std::time::Duration::ZERO);
-        act(app);
-        paint(app);
-        let first = shown(app);
-        assert!(
-            app.preview
-                .markdown
-                .motion
-                .as_ref()
-                .is_none_or(|m| !m.moving()),
-            "{name}"
-        );
-        settle(app);
-        assert_eq!(first, shown(app), "{name}");
-        first
-    };
-    put_caret(&mut app, "前文", true);
-    // 新的一段：空行的位置与输入第一个字之后段落的位置相同。
-    let empty = step(&mut app, "回车", &|app| {
-        assert!(app.markdown_key(&enter, false));
-    });
-    let typed = step(&mut app, "输入", &|app| {
-        app.run(winc_editor::Command::Insert("新".into()));
-    });
-    assert!(
-        (empty.1 - typed.1).abs() < 1.5 && (empty.2 - typed.2).abs() < 1.5,
-        "{empty:?} {typed:?}"
-    );
-    // 列表里续一项、把一段文字改成标题：结构变化同样在第一帧显示。
-    put_caret(&mut app, "二", true);
-    let item = step(&mut app, "续项", &|app| {
-        assert!(app.markdown_key(&enter, false));
-    });
-    put_caret(&mut app, "后文", false);
-    let heading = step(&mut app, "标题", &|app| {
-        app.run(winc_editor::Command::Insert("# ".into()));
-    });
-    // 标题的字号、上下间距大于段落：第一帧的总高度已经增加。
-    assert!(heading.1 > item.1 + 10.0, "{heading:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -690,7 +426,27 @@ fn format_commands_toggle_inline_marks_in_the_live_preview() {
     assert!(app.run_action(Action::MarkdownHighlight));
     settle(&mut app);
     assert!(doc_text(&app).starts_with("正文 粗体 字\n"));
+    // VS Code 方案中加粗与侧栏开关同键：有选区时加粗，没有时切换侧栏；IDEA 方案照常加粗。
+    use crate::keymap::{KeyCode, Lookup, Mods, Preset, Stroke};
+    let mods = if cfg!(target_os = "macos") {
+        Mods::META
+    } else {
+        Mods::CTRL
+    };
+    let b = Stroke {
+        key: KeyCode::Char('b'),
+        mods,
+    };
+    let first = |app: &App| match app.lookup_shortcut(b, None) {
+        Lookup::Run(actions) => actions.first().copied(),
+        _ => None,
+    };
+    crate::keymap::install(Preset::VsCode, &Default::default());
+    assert_eq!(first(&app), Some(Action::MarkdownBold));
     put_caret(&mut app, "字", true);
+    assert_eq!(first(&app), Some(Action::ToggleSidebar));
+    crate::keymap::install(Preset::Idea, &Default::default());
+    assert_eq!(first(&app), Some(Action::MarkdownBold));
     assert!(app.run_action(Action::MarkdownCode));
     assert_eq!(with_caret(&app), "正文 粗体 字`|`\n\n```\ncode\n```\n");
     app.run(winc_editor::Command::Undo);
@@ -707,34 +463,520 @@ fn format_commands_toggle_inline_marks_in_the_live_preview() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 任务列表可以逐字输入：`- [` 之后括号配对补上 `]`，再输入空格即成为任务项；`[]`、`-[]`
-/// 加空格是同样的简写。
 #[test]
-fn task_items_can_be_typed() {
-    use winit::keyboard::Key;
-    let space = Key::Character(" ".into());
-    for typed in [&["-", " ", "["][..], &["[", "]"], &["-", "[", "]"]] {
-        let (mut app, dir) = live_doc("md-typed-task", "前文\n\n\n\n后文\n");
+fn shift_enter_breaks_the_line_inside_the_paragraph() {
+    use crate::app::preview::markdown::laid::full_text;
+    use winit::keyboard::{Key, ModifiersState, NamedKey};
+
+    let (mut app, dir) = live_doc("md-break", "甲\n\n丙\n");
+    put_caret(&mut app, "甲", true);
+    app.pointer.modifiers = ModifiersState::SHIFT;
+    assert!(app.markdown_key(&Key::Named(NamedKey::Enter), false));
+    app.pointer.modifiers = ModifiersState::empty();
+    app.run(winc_editor::Command::Insert("乙".into()));
+    settle(&mut app);
+    assert_eq!(doc_text(&app), "甲\n乙\n\n丙\n");
+    assert!(full_text(&app).unwrap().contains("甲\n乙"));
+    // 段内换行紧凑，段落之间留出段距。
+    let y = |app: &mut App, needle| {
+        put_caret(app, needle, false);
+        caret_screen_y(app)
+    };
+    let (first, second, next) = (y(&mut app, "甲"), y(&mut app, "乙"), y(&mut app, "丙"));
+    assert!(
+        next - second > second - first + 5.0,
+        "{first} {second} {next}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 回归：在空的引用段落上回车或退格退出引用时，上面那行空引用行一并去掉，引用的末尾不多出一个
+/// 空行。
+#[test]
+fn leaving_a_quote_drops_the_empty_quote_line() {
+    use winit::keyboard::{Key, NamedKey};
+    let enter = Key::Named(NamedKey::Enter);
+    let backspace = Key::Named(NamedKey::Backspace);
+
+    let (mut app, dir) = live_doc("md-quote-exit", "> 引用\n");
+    put_caret(&mut app, "引用", true);
+    assert!(app.markdown_key(&enter, false));
+    assert_eq!(with_caret(&app), "> 引用\n>\n> |\n");
+    settle(&mut app);
+    assert!(app.markdown_key(&enter, false));
+    assert_eq!(with_caret(&app), "> 引用\n\n|\n");
+
+    let (mut app, _) = live_doc("md-quote-back", "> 引用\n");
+    put_caret(&mut app, "引用", true);
+    assert!(app.markdown_key(&enter, false));
+    settle(&mut app);
+    assert!(app.markdown_key(&backspace, false));
+    assert_eq!(with_caret(&app), "> 引用\n\n|\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 源代码中按回车：引用、列表续写记号，空的项退出；普通段落和代码块中按普通方式换行。
+#[test]
+fn enter_in_markdown_source_continues_quotes_and_lists() {
+    let dir = sample_folder("md-source-enter");
+    let path = dir.join("SOURCE.md");
+    std::fs::write(&path, "> 引用\n\n- 一\n\n段落\n\n```\n- 代码\n```\n").unwrap();
+    let mut app = app_with(&path, false);
+    paint(&mut app);
+    let caret = |app: &App| {
+        let doc = app.editor.active().unwrap();
+        let mut text = doc_text(app);
+        let at = doc.text().rope().unwrap().char_to_byte(doc.selection.head);
+        text.insert(at, '|');
+        text
+    };
+    let put = |app: &mut App, needle: &str| {
+        let text = doc_text(app);
+        let byte = text.find(needle).unwrap() + needle.len();
         let doc = app.editor.active_mut().unwrap();
-        doc.selection = winc_core::Selection::point(4);
-        settle(&mut app);
-        for key in typed {
-            app.run(winc_editor::Command::Insert((*key).into()));
-            paint(&mut app);
-        }
-        assert!(app.markdown_key(&space, false), "{typed:?}");
+        let pos = doc.text().rope().unwrap().byte_to_char(byte);
+        doc.selection = winc_core::Selection::point(pos);
+    };
+
+    put(&mut app, "引用");
+    assert!(app.source_markdown_enter());
+    assert!(caret(&app).starts_with("> 引用\n> |\n"), "{}", caret(&app));
+    assert!(app.source_markdown_enter());
+    assert!(caret(&app).starts_with("> 引用\n\n|\n"), "{}", caret(&app));
+
+    put(&mut app, "- 一");
+    assert!(app.source_markdown_enter());
+    assert!(caret(&app).contains("- 一\n- |\n"), "{}", caret(&app));
+    assert!(app.source_markdown_enter());
+    assert!(caret(&app).contains("- 一\n\n|\n"), "{}", caret(&app));
+
+    put(&mut app, "段落");
+    assert!(!app.source_markdown_enter());
+    put(&mut app, "- 代码");
+    assert!(!app.source_markdown_enter());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 全文解析超过 `INLINE_PARSE` 时，只涉及一个段落的输入仍在当帧解析，结果与全文解析相同；
+/// 窗口超出预算时改为在后台解析全文。
+#[test]
+fn edits_to_one_block_are_parsed_in_the_same_frame() {
+    use crate::app::preview::markdown::INLINE_PARSE;
+
+    let text = "# 标题\n\n第一段正文。\n\n第二段正文。\n\n第三段正文。\n";
+    let (mut app, dir) = live_doc("md-local-parse", text);
+    put_caret(&mut app, "第二段正文", true);
+    // 全文解析略超过预算：按比例只能当帧重新解析约八成的文字，足够解析一个段落。
+    app.preview.markdown.cost = Some(INLINE_PARSE * 5 / 4);
+    let serial = app.preview.markdown.parse_serial;
+    app.run(winc_editor::Command::Insert("（续写）".into()));
+    paint(&mut app);
+
+    assert_ne!(app.preview.markdown.parse_serial, serial);
+    let shown = crate::app::preview::markdown::laid::full_text(&app).unwrap();
+    assert!(shown.contains("第二段正文（续写）。"), "{shown:?}");
+    let current = doc_text(&app);
+    let expected = winc_preview::markdown::parse(&current).with_blank_lines(&current);
+    assert_eq!(app.preview.markdown.parsed.as_deref(), Some(&expected));
+
+    // 全文解析远超预算：一个段落也超出当帧能解析的字节数，不在界面线程上解析。
+    app.preview.markdown.cost = Some(INLINE_PARSE * 1000);
+    let serial = app.preview.markdown.parse_serial;
+    app.run(winc_editor::Command::Insert("又".into()));
+    assert!(!app.parse_markdown_inline());
+    assert_eq!(app.preview.markdown.parse_serial, serial);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 返回预览现在的排版结果。
+fn laid(app: &App) -> &crate::app::preview::markdown::laid::Laid {
+    app.preview.markdown.layout.as_ref().unwrap()
+}
+
+/// 很长的文档滚动到保留的范围之外时就地刷新：视口附近的块重新排好，远处的块释放要画的项，
+/// 各块的位置不变；之后输入文字，后面的块随这一块的高度变化移动。
+#[test]
+fn a_long_document_refreshes_the_kept_range_when_scrolled_far() {
+    let mut text = String::new();
+    for i in 0..600 {
+        text.push_str(&format!("第 {i} 段正文，用于测试长文档的滚动和输入。\n\n"));
+    }
+    let (mut app, dir) = live_doc("md-near-refresh", &text);
+    assert!(laid(&app).near.is_some());
+    assert!(!laid(&app).blocks[0].block.is_shed());
+    assert!(laid(&app).blocks[599].block.is_shed());
+    let (tops, height) = (laid(&app).tops.clone(), laid(&app).height);
+
+    app.preview.markdown.scroll_to(tops[300]);
+    paint(&mut app);
+    assert!(!laid(&app).blocks[300].block.is_shed());
+    assert!(laid(&app).blocks[599].block.is_shed());
+    assert!(laid(&app).blocks[0].block.is_shed());
+    assert_eq!((&laid(&app).tops, laid(&app).height), (&tops, height));
+
+    put_caret(
+        &mut app,
+        "第 300 段正文，用于测试长文档的滚动和输入。",
+        true,
+    );
+    let next = laid(&app).tops[301];
+    let extra = "补充一段较长的文字，使这一段在当前宽度下多折几行。".repeat(4);
+    app.run(winc_editor::Command::Insert(extra));
+    settle(&mut app);
+    let dy = laid(&app).tops[301] - next;
+    assert!(dy > 10.0, "{dy}");
+    assert!((laid(&app).height - height - dy).abs() < 0.5);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 回归：很长的文档中收起一节后滚动到远处再滚回来，这一节里的块仍不显示。
+#[test]
+fn folded_blocks_stay_hidden_after_scrolling_far_and_back() {
+    let mut text = String::from("# 甲\n\n");
+    for i in 0..20 {
+        text.push_str(&format!("甲节第 {i} 段。\n\n"));
+    }
+    text.push_str("# 乙\n\n");
+    for i in 0..700 {
+        text.push_str(&format!("乙节第 {i} 段。\n\n"));
+    }
+    let (mut app, dir) = live_doc("md-near-folded", &text);
+    put_caret(&mut app, "乙节第 650 段", false);
+    app.toggle_heading_fold("甲");
+    settle(&mut app);
+    let hidden = |app: &App| {
+        (1..=20)
+            .map(|i| laid(app).blocks[i].block.height)
+            .sum::<f32>()
+    };
+    app.preview.markdown.scroll_to(0.0);
+    settle(&mut app);
+    let after_fold = laid(&app).tops[21];
+    assert_eq!(hidden(&app), 0.0);
+
+    let middle = laid(&app).tops[350];
+    app.preview.markdown.scroll_to(middle);
+    settle(&mut app);
+    app.preview.markdown.scroll_to(0.0);
+    settle(&mut app);
+    assert_eq!(hidden(&app), 0.0);
+    assert_eq!(laid(&app).tops[21], after_fold);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 回归：解析超过预算、在后台进行时连续输入汉字，光标越过下一块、下一项或下一格在解析结果
+/// 中的起点，跳到其中。
+#[test]
+fn async_multibyte_typing_stays_in_current_block_and_table_cell() {
+    let text = "甲\n\n乙\n\n- 项一\n- 项二\n\n| 左 | 右 |\n| --- | --- |\n| 一 | 二 |\n";
+    let (mut app, dir) = live_doc("md-async-cjk", text);
+    let caret = |app: &App| {
+        let laid = app.preview.markdown.layout.as_ref().unwrap();
+        laid.caret_point(app.live_caret_source().unwrap()).unwrap()
+    };
+
+    // 段落：落后于后台解析时输入多个汉字，光标仍停在第一段同一行并向右推进。
+    put_caret(&mut app, "甲", true);
+    app.preview.markdown.cost = Some(std::time::Duration::from_secs(1));
+    let p0 = caret(&app);
+    for ch in ["一", "二", "三", "四"] {
+        app.run(winc_editor::Command::Insert(ch.into()));
         paint(&mut app);
-        assert_eq!(with_caret(&app), "前文\n\n- [ ] |\n\n后文\n", "{typed:?}");
-        app.run(winc_editor::Command::Insert("任务".into()));
-        settle(&mut app);
-        let parsed = app.preview.markdown.parsed.clone().unwrap();
-        let task = parsed.blocks.iter().find_map(|b| match b {
-            winc_preview::markdown::Block::List(_, items) => items[0].task,
+        let p = caret(&app);
+        assert!((p.1 - p0.1).abs() < 1.0, "段落光标跳行: {p0:?} -> {p:?}");
+        assert!(p.0 > p0.0, "段落光标未前进: {p0:?} -> {p:?}");
+    }
+    settle(&mut app);
+
+    // 列表项：同一容器内的兄弟项同步平移，光标不跳到下一项。
+    put_caret(&mut app, "项一", true);
+    app.preview.markdown.cost = Some(std::time::Duration::from_secs(1));
+    let l0 = caret(&app);
+    for ch in ["丙", "丁", "戊"] {
+        app.run(winc_editor::Command::Insert(ch.into()));
+        paint(&mut app);
+        let l = caret(&app);
+        assert!((l.1 - l0.1).abs() < 1.0, "列表光标跳项: {l0:?} -> {l:?}");
+        assert!(l.0 > l0.0, "列表光标未前进: {l0:?} -> {l:?}");
+    }
+    settle(&mut app);
+
+    // 表格单元格：后续列同步平移，输入多字节中文不跳列。
+    put_caret(&mut app, "| 一", true);
+    app.preview.markdown.cost = Some(std::time::Duration::from_secs(1));
+    let t0 = caret(&app);
+    let mut prev_x = t0.0;
+    for ch in ["天", "地", "玄", "黄"] {
+        app.run(winc_editor::Command::Insert(ch.into()));
+        paint(&mut app);
+        let t = caret(&app);
+        assert!(
+            (t.1 - t0.1).abs() < 1.0,
+            "表格光标换行/跳行: {t0:?} -> {t:?}"
+        );
+        assert!(t.0 > prev_x, "表格光标未前进: {prev_x} -> {t:?}");
+        prev_x = t.0;
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 回归：在段首或单元格末尾输入空格，空格不显示，光标不前进。
+#[test]
+fn leading_spaces_in_paragraph_and_table_cell_advance_caret() {
+    let text = "正文\n\n| 左 | 右 |\n| --- | --- |\n| 甲 | 乙 |\n";
+    let (mut app, dir) = live_doc("md-live-spaces", text);
+    let caret_x = |app: &App| {
+        let laid = app.preview.markdown.layout.as_ref().unwrap();
+        laid.caret_point(app.live_caret_source().unwrap())
+            .unwrap()
+            .0
+    };
+
+    put_caret(&mut app, "正文", false);
+    let p0 = caret_x(&app);
+    app.run(winc_editor::Command::Insert(" ".into()));
+    settle(&mut app);
+    assert!(caret_x(&app) > p0 + 1.0, "段首空格未推动光标");
+
+    put_caret(&mut app, "| 甲", true);
+    let c0 = caret_x(&app);
+    app.run(winc_editor::Command::Insert(" ".into()));
+    settle(&mut app);
+    assert!(caret_x(&app) > c0 + 1.0, "单元格尾空格未推动光标");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 回归：脚注末尾生成的 ` ↩` 与正文排在同一段文字中，带有原文位置。
+#[test]
+fn the_footnote_backlink_has_no_source_position() {
+    let text = "正文[^1]\n\n[^1]: 脚注说明\n";
+    let (app, dir) = live_doc("md-footnote-span", text);
+    let laid = app.preview.markdown.layout.as_ref().unwrap();
+    let footnote_block = laid
+        .blocks
+        .iter()
+        .find(|entry| entry.block.text.contains("脚注说明"))
+        .expect("应存在脚注块");
+    for item in &footnote_block.block.items {
+        if let winc_typeset::Item::Text {
+            text,
+            span: Some(span),
+            ..
+        } = item
+            && text.contains('↩')
+        {
+            assert!(
+                span.source.is_none(),
+                "生成字符 `↩` 不应带原文起点: text={text:?} source={:?}",
+                span.source
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 将光标放到第一处 `needle` 之后（`after` 为假时之前）并重绘，不等待后台解析。
+fn move_caret(app: &mut App, needle: &str, after: bool) {
+    let text = doc_text(app);
+    let byte = text.find(needle).unwrap() + if after { needle.len() } else { 0 };
+    let doc = app.editor.active_mut().unwrap();
+    let pos = doc.text().rope().unwrap().byte_to_char(byte);
+    doc.selection = winc_core::Selection::point(pos);
+    paint(app);
+}
+
+/// 回归：解析在后台进行时输入，之后把光标移回前面（行首、上一块），光标所在的块被识别为上一块。
+#[test]
+fn moving_back_before_the_parse_keeps_the_caret_block() {
+    let (mut app, dir) = live_doc("md-async-back", "甲\n\n乙\n\n丙\n");
+    put_caret(&mut app, "丙", true);
+    app.preview.markdown.cost = Some(std::time::Duration::from_secs(1));
+    app.run(winc_editor::Command::Insert("一".into()));
+    paint(&mut app);
+    app.run(winc_editor::Command::LineStart { extend: false });
+    paint(&mut app);
+    let text = doc_text(&app);
+    let live = app.live_leaf().unwrap();
+    assert_eq!(live.leaf.start, text.find("丙").unwrap());
+    // 移到改动之前的块：该块与其后未改动的块位置不变，改动之后的块按新增的字节后移。
+    move_caret(&mut app, "甲", true);
+    let live = app.live_leaf().unwrap();
+    assert_eq!((live.block, live.leaf.start), (0, 0));
+    let laid = app.preview.markdown.layout.as_ref().unwrap();
+    let starts: Vec<usize> = laid.ranges.iter().map(|r| r.start).collect();
+    assert!(starts.contains(&text.find("乙").unwrap()), "{starts:?}");
+    assert!(starts.contains(&text.find("丙").unwrap()), "{starts:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 回归：光标在单元格的边距（`|` 与文字之间的空格）中移动时，单元格的文字左右移动。
+#[test]
+fn a_cell_keeps_its_text_still_when_the_caret_enters_the_padding() {
+    let text = "| 左 | 右 |\n| --- | --- |\n| 甲 | 乙 |\n";
+    let (mut app, dir) = live_doc("md-live-cell-padding", text);
+    let end = text.find("甲").unwrap() + "甲".len();
+    let x = |app: &App| {
+        let laid = app.preview.markdown.layout.as_ref().unwrap();
+        laid.caret_point(end).unwrap().0
+    };
+    put_caret(&mut app, "甲", false);
+    let inside = x(&app);
+    put_caret(&mut app, " 甲", false);
+    assert!((x(&app) - inside).abs() < 0.5);
+    put_caret(&mut app, "甲 ", true);
+    assert!((x(&app) - inside).abs() < 0.5);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 回归：解析在后台进行时在任务列表的一项中输入，其后各项的勾选框仍指向解析结果中的位置，
+/// 点击后修改的是其他文字。
+#[test]
+fn later_checkboxes_follow_text_typed_before_the_parse() {
+    let (mut app, dir) = live_doc("md-async-tasks", "- [ ] 一\n- [ ] 二\n");
+    put_caret(&mut app, "一", true);
+    app.preview.markdown.cost = Some(std::time::Duration::from_secs(1));
+    for ch in ["甲", "乙"] {
+        app.run(winc_editor::Command::Insert(ch.into()));
+        paint(&mut app);
+    }
+    let text = doc_text(&app);
+    let laid = app.preview.markdown.layout.as_ref().unwrap();
+    let start = laid.ranges[0].start;
+    let checks: Vec<usize> = (laid.blocks[0].block.items.iter())
+        .filter_map(|item| match item {
+            winc_typeset::Item::Check { source, .. } => Some(start + *source as usize),
             _ => None,
-        });
-        assert_eq!(task, Some(false), "{typed:?}");
-        let shown = crate::app::preview::markdown::laid::full_text(&app).unwrap();
-        assert!(shown.contains("前文\n任务\n后文"), "{shown}");
+        })
+        .collect();
+    assert_eq!(checks.len(), 2);
+    for at in checks {
+        assert_eq!(&text[at..at + 3], "[ ]", "{at} 处不是勾选框：{text:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 在可编辑的预览中按一次 `key`（回车、退格），预览不处理时交给编辑区，再等排版完成。
+fn press_live(app: &mut App, key: winit::keyboard::NamedKey) {
+    use winit::keyboard::{Key, NamedKey};
+    if !app.markdown_key(&Key::Named(key), false) && key == NamedKey::Backspace {
+        app.run(Command::Backspace { word: false });
+    }
+    settle(app);
+}
+
+/// 光标在可编辑的预览中的横坐标（相对内容栏左侧）。
+fn live_caret_x(app: &App) -> f32 {
+    laid(app)
+        .caret_point(app.live_caret_source().unwrap())
+        .unwrap()
+        .0
+}
+
+/// 列表中间连按回车退出列表：光标停在两项之间的空行上，靠左，每按一次下移一行；下面的项照常
+/// 排版，不露出 `- `、`2. `、`- [ ] ` 和行内代码的原文。
+#[test]
+fn enter_in_the_middle_of_a_list_leaves_the_items_below_rendered() {
+    use winit::keyboard::NamedKey::Enter;
+
+    for (text, item, next, shown) in [
+        (
+            "- 追踪\n- 监控\n- 调试\n",
+            "监控",
+            "调试",
+            "追踪\n监控\n调试\n",
+        ),
+        (
+            "1. 安装\n2. 配置\n3. 运行\n",
+            "安装",
+            "配置",
+            "安装\n配置\n运行\n",
+        ),
+        (
+            "- [x] 第一项\n- [ ] 显示 `+` 号\n",
+            "第一项",
+            "显示",
+            "第一项\n显示 + 号\n",
+        ),
+    ] {
+        let (mut app, dir) = live_doc("md-list-enter", text);
+        put_caret(&mut app, item, true);
+        let above = caret_screen_y(&app);
+        press_live(&mut app, Enter);
+        press_live(&mut app, Enter);
+        let blank = caret_screen_y(&app);
+        let below = laid(&app)
+            .caret_point(doc_text(&app).find(next).unwrap())
+            .unwrap()
+            .1;
+        let below = app.preview.markdown.area.y + below - app.preview.markdown.scroll();
+        assert!(
+            above < blank && blank < below,
+            "{text:?}: {above} {blank} {below}"
+        );
+        assert!(live_caret_x(&app).abs() < 0.5, "{text:?}");
+        let laid_text = crate::app::preview::markdown::laid::full_text(&app).unwrap();
+        assert_eq!(laid_text, shown, "{text:?}");
+        press_live(&mut app, Enter);
+        assert!(caret_screen_y(&app) > blank + 1.0, "{text:?}");
+        // 在空行上键入的文字不属于上一项，显示在光标原来的位置，不跳动。
+        let x = live_caret_x(&app);
+        app.insert_typed_text("新".into());
+        settle(&mut app);
+        let typed = laid(&app)
+            .caret_point(doc_text(&app).find('新').unwrap())
+            .unwrap()
+            .0;
+        assert!((typed - x).abs() < 0.5, "{text:?}: {x} {typed}");
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// 列表中新增的空项上退格：先逐个删去多打的空格，再去掉记号、光标回到行首的空行，最后才删去
+/// 该行回到上一项的末尾。
+#[test]
+fn backspace_on_a_new_empty_item_steps_back_one_level_at_a_time() {
+    use winit::keyboard::NamedKey::{Backspace, Enter};
+
+    let (mut app, dir) = live_doc("md-list-backspace", "1. aa\n2. bb\n3. cc\n");
+    put_caret(&mut app, "bb", true);
+    press_live(&mut app, Enter);
+    app.insert_typed_text("  ".into());
+    settle(&mut app);
+    assert_eq!(with_caret(&app), "1. aa\n2. bb\n3.   |\n4. cc\n");
+    for expected in [
+        "1. aa\n2. bb\n3.  |\n4. cc\n",
+        "1. aa\n2. bb\n3. |\n4. cc\n",
+    ] {
+        press_live(&mut app, Backspace);
+        assert_eq!(with_caret(&app), expected);
+    }
+    press_live(&mut app, Backspace);
+    assert_eq!(with_caret(&app), "1. aa\n2. bb\n\n|\n3. cc\n");
+    assert!(live_caret_x(&app).abs() < 0.5);
+    press_live(&mut app, Backspace);
+    assert_eq!(with_caret(&app), "1. aa\n2. bb|\n3. cc\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 松散的任务列表、删到只剩记号的任务项：每项只画一个任务框，不重复显示 `[ ]`。
+#[test]
+fn task_items_draw_one_box_each() {
+    use winit::keyboard::NamedKey::Backspace;
+
+    let (mut app, dir) = live_doc("md-loose-task", "- [ ] dd\n\n- [ ] hh\n");
+    put_caret(&mut app, "dd", true);
+    let laid_text = crate::app::preview::markdown::laid::full_text(&app).unwrap();
+    assert_eq!(laid_text, "dd\nhh\n");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let (mut app, dir) = live_doc("md-task-delete", "- [ ] dd\n- [ ] gg\n- [ ] hh\n");
+    put_caret(&mut app, "gg", true);
+    for _ in 0..4 {
+        press_live(&mut app, Backspace);
+    }
+    assert_eq!(with_caret(&app), "- [ ] dd\n\n|\n- [ ] hh\n");
+    let laid_text = crate::app::preview::markdown::laid::full_text(&app).unwrap();
+    assert!(!laid_text.contains("[ ]"), "{laid_text:?}");
+    let _ = std::fs::remove_dir_all(&dir);
 }

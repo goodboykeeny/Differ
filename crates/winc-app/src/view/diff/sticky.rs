@@ -38,7 +38,7 @@ pub(super) fn draw(
         .map(|(side, top)| (side, pinned_rows(app, view, side, top, max)))
         .filter(|(_, rows)| !rows.is_empty())
         .collect();
-    // 两侧的固定区域合为一条：盖住中间一栏的带子，下沿取较深的一侧，阴影只有一道。
+    // 两侧的固定区域合为一条：遮住中间一栏的带子，下沿取较深的一侧，阴影只有一道。
     let Some((_, deepest)) = sides.iter().max_by(|(_, a), (_, b)| {
         let height = |rows| pinned_height(app, rows).unwrap_or(0.0);
         height(a).total_cmp(&height(b))
@@ -49,7 +49,7 @@ pub(super) fn draw(
     let height = pinned_height(app, deepest).unwrap_or(0.0);
     draw_pinned_shadow(app, frame, body, deepest);
     let band = Rect::new(body.x, body.y, body.w, height);
-    frame.rect_clipped(band, app.palette.editor_bg, 0.0, body);
+    frame.surface_clipped(band, 0.0, app.palette.editor_bg, body);
 
     let lh = app.fonts.line_height;
     let mut pinned = Vec::new();
@@ -146,7 +146,6 @@ fn draw_side(
 ) {
     let pane = parts.panes[side];
     let source = view.side(side);
-    let language = source.highlighter.language();
     let tab_width = app.editor.tab_width;
     let origin_x = pane.text.x + DIFF_TEXT_PAD - scroll_x;
     let (mut chars, mut tokens, mut number) = (Vec::new(), Vec::new(), String::new());
@@ -166,13 +165,7 @@ fn draw_side(
             }
             draw_line_number(app, frame, &pane, line, baseline, &mut number);
             line_chars(source, line, &mut chars);
-            // 尚未推算到该行的高亮状态时按普通文本绘制，推算完成后的下一帧显示语法着色。
-            match source.highlighter.known_state(line) {
-                Some(state) => {
-                    winc_syntax::highlight_line(language, &chars, state, &mut tokens);
-                }
-                None => tokens.clear(),
-            }
+            source.highlighter.known_tokens(line, &mut tokens);
             draw_glyphs(
                 app, frame, &chars, &tokens, origin_x, baseline, tab_width, pane.text,
             );

@@ -1,8 +1,25 @@
 //! 可编辑的预览中用鼠标选中文字后显示的格式工具栏（`markdown.selectionToolbar`）：选区不变时
 //! 显示，按钮执行对应的写作命令。
 
+use winit::keyboard::Key;
+
 use super::*;
-use crate::keymap::Action;
+use crate::app::input::keyboard::is_modifier;
+use crate::keymap::{Action, Lookup, Stroke};
+
+/// 显示格式工具栏的选区，以及工具栏固定的位置。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct SelectionToolbar {
+    /// 选区所在的文档。
+    pub doc: DocumentId,
+    /// 选区：改变后不再显示工具栏。
+    pub selection: winc_core::Selection,
+    /// 点击过按钮后工具栏固定的左边缘（逻辑像素，相对内容的左边缘）；为 `None` 时按选区放置。
+    ///
+    /// 按钮增删标记、改变字形之后选区的宽度随之改变，工具栏不再跟随选区的中点移动，连续点击时
+    /// 按钮留在原处。
+    pub left: Option<f32>,
+}
 
 /// 工具栏中的按钮。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,15 +110,36 @@ impl App {
         };
         let picked = (self.editor.active())
             .filter(|d| !d.selection.is_empty() && d.extra_selections().is_empty() && one_line(d))
-            .map(|d| (d.id, d.selection));
+            .map(|d| SelectionToolbar {
+                doc: d.id,
+                selection: d.selection,
+                left: None,
+            });
         self.preview.markdown.toolbar = picked.filter(|_| enabled && self.markdown_live());
         self.request_redraw();
     }
 
+    /// 按下 `key`（对应快捷键 `stroke`）后是否仍显示工具栏。
+    ///
+    /// 按键后不再显示，鼠标重新选中时再显示；不改变文字和选区的按键除外：单独按修饰键（快捷键
+    /// 的前半）和复制。一些划词工具在选中文字后模拟按下复制键，工具栏不因此消失。
+    pub(in crate::app) fn keeps_selection_toolbar(
+        &self,
+        key: &Key,
+        stroke: Option<Stroke>,
+    ) -> bool {
+        let modifier = is_modifier(key);
+        let copies = stroke.is_some_and(|stroke| {
+            let found = self.lookup_shortcut(stroke, None);
+            matches!(found, Lookup::Run(actions) if actions.first() == Some(&Action::Copy))
+        });
+        modifier || copies
+    }
+
     /// 返回显示工具栏的选区；选区已改变时为 `None`。
     pub(crate) fn selection_toolbar(&self) -> Option<winc_core::Selection> {
-        let (id, selection) = self.preview.markdown.toolbar?;
-        let doc = self.editor.active().filter(|d| d.id == id)?;
+        let SelectionToolbar { doc, selection, .. } = self.preview.markdown.toolbar?;
+        let doc = self.editor.active().filter(|d| d.id == doc)?;
         (doc.selection == selection && self.markdown_live()).then_some(selection)
     }
 
@@ -132,12 +170,17 @@ impl App {
             .collect()
     }
 
-    /// 执行工具栏中的按钮 `tool`；之后的选区上仍显示工具栏。
+    /// 执行工具栏中的按钮 `tool`；之后的选区上仍显示工具栏，左右位置不变。
     pub(in crate::app) fn run_selection_tool(&mut self, tool: Tool) {
         match tool.mark() {
             Some(mark) => {
+                let content = self.preview.markdown.layout.as_ref().map(|laid| laid.left);
+                let left = (self.hits.selection_card.zip(content)).map(|(card, x)| card.x - x);
                 self.live_format(mark);
                 self.offer_selection_toolbar();
+                if let Some(toolbar) = &mut self.preview.markdown.toolbar {
+                    toolbar.left = left;
+                }
             }
             None => {
                 self.markdown_link(false);

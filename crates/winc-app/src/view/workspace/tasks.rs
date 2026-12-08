@@ -17,7 +17,7 @@ const CHIP_GAP: f32 = 4.0;
 
 /// 绘制任务视图。
 pub(in crate::view) fn draw_tasks(app: &mut App, frame: &mut Frame<'_>) {
-    let p = app.palette;
+    let p = &*app.palette;
     let panel = app.panel_rect();
     let clip = app.layout.sidebar.intersect(panel);
     let header = app.layout.sidebar_header;
@@ -44,7 +44,7 @@ pub(in crate::view) fn draw_tasks(app: &mut App, frame: &mut Frame<'_>) {
     match app.tasks.selected.clone() {
         Some(name) => {
             if app.pointer.hover == Hover::Tasks(TaskTarget::Back) {
-                frame.rect_clipped(band.inset(0.0, 3.0), p.hover, RADIUS_ROW, clip);
+                frame.rect_clipped(band.inset(0.0, 3.0), RADIUS_ROW, p.hover, clip);
             }
             let cy = band.y + band.h / 2.0;
             icons::chevron_turned(
@@ -56,7 +56,7 @@ pub(in crate::view) fn draw_tasks(app: &mut App, frame: &mut Frame<'_>) {
                 clip,
             );
             let count = t!("tasks-file-count", count = app.task_file_count());
-            let count_w = frame.measure(FontKind::Ui, app.fonts.ui_small, &count);
+            let count_w = frame.measure(Font::ui(app.fonts.ui_small), &count);
             let room = (band.w - 28.0 - count_w - 8.0).max(0.0);
             let name = ellipsize(frame, &name, app.fonts.ui, room);
             ui_text(frame, app, band.x + 22.0, band, &name, p.text, clip);
@@ -152,13 +152,13 @@ pub(in crate::view) fn draw_tasks(app: &mut App, frame: &mut Frame<'_>) {
         let hovered = app.pointer.hover == Hover::Tasks(target);
         let current = matches!(*row, TaskRow::File(i, f) if app.tasks.current == Some((i, f)));
         if let Some(color) = row_color(p, current, true, hovered) {
-            frame.rect_clipped(pill, color, RADIUS_ROW, clip);
+            frame.rect_clipped(pill, RADIUS_ROW, color, clip);
         }
         let cy = icon_center_y(app, line, app.fonts.ui);
         let small = app.fonts.ui_small;
         // 行右端小一号的次要色文字，返回它的左边。
         let tail = |frame: &mut Frame<'_>, text: &str, color: Color, right: f32| {
-            let x = right - frame.measure(FontKind::Ui, small, text);
+            let x = right - frame.measure(Font::ui(small), text);
             label(frame, app, small, (x, line), text, color, clip);
             x - 8.0
         };
@@ -170,7 +170,7 @@ pub(in crate::view) fn draw_tasks(app: &mut App, frame: &mut Frame<'_>) {
                 let count = task.projects.len().to_string();
                 let right = tail(frame, &count, p.text_muted, right);
                 icons::branch_small(frame, (pill.x + 12.0, cy), p.accent, clip);
-                let name_w = frame.measure(FontKind::Ui, app.fonts.ui, &task.name);
+                let name_w = frame.measure(Font::ui(app.fonts.ui), &task.name);
                 let x = pill.x + 24.0;
                 let name = ellipsize(frame, &task.name, app.fonts.ui, (right - x).max(0.0));
                 ui_text(frame, app, x, line, &name, p.text, clip);
@@ -196,7 +196,7 @@ pub(in crate::view) fn draw_tasks(app: &mut App, frame: &mut Frame<'_>) {
                     p.text_muted
                 };
                 let x = pill.x + 22.0;
-                let name_w = frame.measure(FontKind::Ui, app.fonts.ui, &project.name);
+                let name_w = frame.measure(Font::ui(app.fonts.ui), &project.name);
                 let room = (right - x - name_w - 10.0).max(0.0);
                 let detail = ellipsize(frame, &detail, small, room);
                 let right = tail(frame, &detail, color, right);
@@ -222,7 +222,7 @@ pub(in crate::view) fn draw_tasks(app: &mut App, frame: &mut Frame<'_>) {
                 let name = winc_editor::display_name(&file.path);
                 let dir = relative.parent().map(|d| d.display().to_string());
                 let x = pill.x + 30.0;
-                let name_w = frame.measure(FontKind::Ui, app.fonts.ui, &name);
+                let name_w = frame.measure(Font::ui(app.fonts.ui), &name);
                 let shown = ellipsize(frame, &name, app.fonts.ui, (right - x).max(0.0));
                 ui_text(frame, app, x, line, &shown, color, clip);
                 let x = x + name_w + 8.0;
@@ -246,11 +246,11 @@ fn draw_chips(
     clip: Rect,
     hits: &mut Vec<(Rect, TaskTarget)>,
 ) {
-    let p = app.palette;
+    let p = &*app.palette;
     let size = app.fonts.ui_small;
     let mut x = row.x;
     for (name, target, on) in chips {
-        let w = frame.measure(FontKind::Ui, size, name) + 2.0 * CHIP_PAD;
+        let w = frame.measure(Font::ui(size), name) + 2.0 * CHIP_PAD;
         if x + w > row.right() {
             break;
         }
@@ -263,7 +263,7 @@ fn draw_chips(
         } else {
             (p.group_bg, p.text_muted)
         };
-        frame.rect_clipped(chip, fill, chip.h / 2.0, clip);
+        frame.rect_clipped(chip, chip.h / 2.0, fill, clip);
         label(frame, app, size, (x + CHIP_PAD, chip), name, color, clip);
         hits.push((chip, *target));
         x += w + CHIP_GAP;

@@ -15,7 +15,6 @@
 //!            U<路径>       不再监视该目录
 //! ```
 
-use std::ffi::OsString;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -62,14 +61,17 @@ struct Throttle {
 /// `E` 再返回错误。
 pub fn run(root: &Path, commands: bool) -> notify::Result<()> {
     let throttle = Arc::new(Mutex::new(Throttle::default()));
-    let mut watcher = notify::recommended_watcher(move |event| match classify(&event) {
+    // 不跟随符号链接：文件树不展开链接到的目录，监视它们只会多占监视名额。
+    let config = notify::Config::default().with_follow_symlinks(false);
+    let handler = move |event: notify::Result<notify::Event>| match classify(&event) {
         Outcome::Send(messages) => send(&messages),
         Outcome::Rescan => request_rescan(&throttle),
         Outcome::Limit => {
             send(b"E\0");
             std::process::exit(1);
         }
-    })?;
+    };
+    let mut watcher = notify::RecommendedWatcher::new(handler, config)?;
     if let Err(error) = watcher.watch(root, RecursiveMode::Recursive) {
         if matches!(error.kind, ErrorKind::MaxFilesWatch) {
             send(b"E\0");
@@ -96,7 +98,9 @@ pub fn run(root: &Path, commands: bool) -> notify::Result<()> {
         let Some((kind, path)) = line.strip_suffix(&[0]).and_then(<[u8]>::split_first) else {
             continue;
         };
-        let path = path_from_bytes(path);
+        let Some(path) = path_from_bytes(path) else {
+            continue;
+        };
         // 附加目录是可选的：监视失败时打开的目录仍然有效。
         let _ = match kind {
             b'W' => watcher.watch(&path, RecursiveMode::Recursive),
@@ -179,30 +183,15 @@ fn send(message: &[u8]) {
     }
 }
 
-/// 返回路径的字节；Linux 上文件名不一定是 UTF-8，按原样传输。
-#[cfg(unix)]
+/// 返回路径在消息中的字节，写法见 `winc_backend::host_path`：Unix 上按原样传输（文件名不一定
+/// 是 UTF-8），Windows 上盘符作为第一段。
 fn path_bytes(path: &Path) -> Vec<u8> {
-    use std::os::unix::ffi::OsStrExt;
-    path.as_os_str().as_bytes().to_vec()
+    winc_backend::host_path::wire(path)
 }
 
-/// 返回路径的字节；其他平台只用于开发时运行，按 UTF-8 有损转换。
-#[cfg(not(unix))]
-fn path_bytes(path: &Path) -> Vec<u8> {
-    path.to_string_lossy().into_owned().into_bytes()
-}
-
-/// 把消息中的字节换成路径。
-#[cfg(unix)]
-fn path_from_bytes(bytes: &[u8]) -> PathBuf {
-    use std::os::unix::ffi::OsStringExt;
-    OsString::from_vec(bytes.to_vec()).into()
-}
-
-/// 把消息中的字节换成路径；其他平台只用于开发时运行，按 UTF-8 有损转换。
-#[cfg(not(unix))]
-fn path_from_bytes(bytes: &[u8]) -> PathBuf {
-    OsString::from(String::from_utf8_lossy(bytes).into_owned()).into()
+/// 把消息中的字节换成路径；不是绝对路径或无法换算时返回 `None`。
+fn path_from_bytes(bytes: &[u8]) -> Option<PathBuf> {
+    winc_backend::host_path::native(bytes).ok()
 }
 
 #[cfg(test)]

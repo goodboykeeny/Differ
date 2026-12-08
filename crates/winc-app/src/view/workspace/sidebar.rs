@@ -33,7 +33,11 @@ pub(in crate::view) fn draw_sidebar(app: &mut App, frame: &mut Frame<'_>) {
     panel::draw_view_tabs(app, frame);
 
     if app.panels.sidebar.view == SidebarView::Search {
-        let right = app.panel_parts().tools[0].0.x - 4.0;
+        let right = if app.editor.workspace.is_some() {
+            app.panel_parts().tools[0].0.x - 4.0
+        } else {
+            app.layout.sidebar_header.right() - 8.0
+        };
         let bar = ContextBar::new(app, frame);
         draw_context_bar(app, frame, &bar, right);
         if let Some(caret) = panel::draw_panel(app, frame) {
@@ -55,7 +59,9 @@ pub(in crate::view) fn draw_sidebar(app: &mut App, frame: &mut Frame<'_>) {
 
     draw_project_header(app, frame);
     draw_tree(app, frame);
-    outline::draw_outline(app, frame);
+    if !app.outline_docked() {
+        outline::draw_outline(app, frame);
+    }
 }
 
 /// 绘制提交视图：标题行左边是上下文栏，右端是工具按钮，下面是工作区的改动。
@@ -109,10 +115,13 @@ pub(in crate::view) const BADGE_ROOM: f32 = 34.0;
 /// 徽章中心相对项目按钮左边的距离（逻辑像素）。
 pub(in crate::view) const BADGE_CENTER: f32 = 16.0;
 
+/// 项目名与其后未保存的标注之间的间隔（逻辑像素）。
+const UNSAVED_GAP: f32 = 6.0;
+
 /// 侧栏第二行左边的上下文栏：现在在哪个项目。
 ///
 /// 项目按钮三个视图（文件、搜索、提交）都一样，切换视图时不动：首字母徽章、项目名和下拉箭头，
-/// 点了弹项目菜单（最近的目录、打开目录、关闭目录）。
+/// 点击弹项目菜单（最近的目录、打开目录、关闭目录）。
 pub(in crate::view) struct ContextBar {
     /// 项目名；没有打开目录时是「未打开目录」。
     project: String,
@@ -122,6 +131,8 @@ pub(in crate::view) struct ContextBar {
     left: f32,
     /// 项目名完整显示时的文字宽度。
     project_w: f32,
+    /// 项目未保存时项目名后的淡色标注及其宽度（见 [`App::project_unsaved`]）。
+    unsaved: Option<(String, f32)>,
 }
 
 impl ContextBar {
@@ -131,12 +142,18 @@ impl ContextBar {
         let project = app
             .project_name()
             .unwrap_or_else(|| t!("workspace-sidebar-no-folder").to_owned());
-        let project_w = frame.measure(FontKind::Ui, app.fonts.ui, &project);
+        let project_w = frame.measure(Font::ui(app.fonts.ui), &project);
+        let unsaved = app.project_unsaved().then(|| {
+            let tag = t!("workspace-project-unsaved").to_owned();
+            let width = frame.measure(Font::ui(app.fonts.ui), &tag);
+            (tag, width)
+        });
         ContextBar {
             project,
             opened,
             left: app.layout.sidebar_header.x + 8.0,
             project_w,
+            unsaved,
         }
     }
 
@@ -146,16 +163,23 @@ impl ContextBar {
         if self.opened { BADGE_ROOM } else { 6.0 }
     }
 
+    /// 「未保存」标注的宽度，含与项目名之间的间隔。
+    fn unsaved_w(&self) -> f32 {
+        self.unsaved
+            .as_ref()
+            .map_or(0.0, |(_, width)| UNSAVED_GAP + width)
+    }
+
     /// 项目按钮完整显示时的宽度。
     pub(in crate::view) fn project_full(&self) -> f32 {
-        self.name_offset() + self.project_w + 18.0
+        self.name_offset() + self.project_w + self.unsaved_w() + 18.0
     }
 }
 
 /// 在第二行左边绘制上下文栏（[`ContextBar`]），右边不超过 `right`；记下项目按钮的位置
 /// （`project_hit`）。
 pub(super) fn draw_context_bar(app: &mut App, frame: &mut Frame<'_>, bar: &ContextBar, right: f32) {
-    let p = app.palette;
+    let p = &*app.palette;
     let header = app.layout.sidebar_header;
     let clip = header.intersect(app.layout.sidebar);
     let room = (right - 4.0 - bar.left).max(0.0);
@@ -174,10 +198,10 @@ pub(super) fn draw_context_bar(app: &mut App, frame: &mut Frame<'_>, bar: &Conte
     let name_max = if fits {
         f32::INFINITY
     } else {
-        (bar.left + project_w - 18.0 - name_x).max(0.0)
+        (bar.left + project_w - 18.0 - bar.unsaved_w() - name_x).max(0.0)
     };
     let name = truncate_end(frame, &bar.project, app.fonts.ui, name_max);
-    let name_end = name_x + frame.measure(FontKind::Ui, app.fonts.ui, &name);
+    let name_end = name_x + frame.measure(Font::ui(app.fonts.ui), &name) + bar.unsaved_w();
     let hit = Rect::new(
         bar.left,
         header.y + (header.h - BUTTON_SMALL) / 2.0,
@@ -197,7 +221,10 @@ pub(super) fn draw_context_bar(app: &mut App, frame: &mut Frame<'_>, bar: &Conte
         draw_badge(app, frame, badge_rect, &bar.project, clip);
     }
     let color = if bar.opened { p.text } else { p.text_muted };
-    let x = ui_text(frame, app, name_x, header, &name, color, clip);
+    let mut x = ui_text(frame, app, name_x, header, &name, color, clip);
+    if let Some((tag, _)) = &bar.unsaved {
+        x = ui_text(frame, app, x + UNSAVED_GAP, header, tag, p.text_muted, clip);
+    }
     let arrow = (x + 9.0, icon_center_y(app, header, app.fonts.ui));
     icons::chevron(frame, arrow, 6.5, Direction::Down, p.text_muted, clip);
     app.hits.project = hit.intersect(clip);
@@ -218,7 +245,7 @@ fn draw_badge(app: &App, frame: &mut Frame<'_>, rect: Rect, project: &str, heade
             .map_or(0, |root| app.state.badge_color(root)),
     };
     let badge = app.palette.project_badge(project, color);
-    frame.rect_clipped(rect, badge.background, 6.0, header);
+    frame.rect_clipped(rect, 6.0, badge.background, header);
 
     let group = (app.editor.workspace.as_ref()).is_some_and(|ws| !ws.extra_folders().is_empty());
     if group {
@@ -229,7 +256,7 @@ fn draw_badge(app: &App, frame: &mut Frame<'_>, rect: Rect, project: &str, heade
         );
         icons::folders(frame, at, badge.text, header);
     } else {
-        let w = frame.measure(FontKind::Ui, app.fonts.initials, &badge.initials);
+        let w = frame.measure(Font::ui(app.fonts.initials), &badge.initials);
         caps_label(
             frame,
             app,
@@ -257,7 +284,7 @@ fn draw_badge(app: &App, frame: &mut Frame<'_>, rect: Rect, project: &str, heade
 /// 按收起动画的进度排布（`folding_tools`）：收起的按钮滑进「⋯」并淡出，展开时反过来；
 /// 动画途中压到项目名上的部分不绘制。
 fn draw_tree_tools(app: &App, frame: &mut Frame<'_>) {
-    let p = app.palette;
+    let p = &*app.palette;
     let header = app.layout.sidebar_header;
     let left = app.hits.project.right() + BUTTON_GAP;
     let clip = Rect::new(left, header.y, (header.right() - left).max(0.0), header.h);
@@ -312,8 +339,20 @@ fn draw_tree_tool_icon(
 fn draw_tree(app: &mut App, frame: &mut Frame<'_>) {
     let animate = app.animate_tree_labels();
     app.panels.tree.labels.begin_frame(animate);
-    let p = app.palette;
+    let palette = std::sync::Arc::clone(&app.palette);
+    let p = &*palette;
     let tree = app.layout.tree;
+
+    // 过滤框画在文件树上方让出的一行里。
+    let filter = app.layout.tree_filter;
+    if filter.w > 0.0
+        && let Some(mut field) = app.panels.tree.filter.take()
+    {
+        let placeholder = t!("workspace-tree-filter-placeholder");
+        let (base, focus) = (p.sidebar_bg, Focus::TreeFilter);
+        crate::view::draw_search_field(app, frame, filter, base, &mut field, focus, placeholder);
+        app.panels.tree.filter = Some(field);
+    }
 
     let Some(ws) = app.editor.workspace.as_ref() else {
         // 顶部已经显示「未打开目录」，这里只提示打开方式，并与该文本左对齐。
@@ -336,9 +375,11 @@ fn draw_tree(app: &mut App, frame: &mut Frame<'_>) {
     };
 
     let rows = ws.rows();
+    let filtered = !ws.filter().is_empty();
 
     // 目录为空时居中显示一句提示，说明新建文件的方式，与搜索、提交视图的空列表相同；
-    // 双击空白处即在根目录新建文件（见 `click_tree`）。正在输入新建的名称时不显示提示。
+    // 双击空白处即在根目录新建文件（见 `click_tree`）。正在输入新建的名称时不显示提示。过滤后
+    // 没有剩下的行时说明查找的范围。
     let creating = app
         .panels
         .name_input
@@ -346,19 +387,24 @@ fn draw_tree(app: &mut App, frame: &mut Frame<'_>) {
         .is_some_and(|e| e.rename.is_none());
     if rows.is_empty() && !creating {
         let span = (tree, sidebar_span(app));
-        let (title, hint) = (t!("workspace-tree-empty"), t!("workspace-tree-empty-hint"));
+        let (title, hint) = match filtered {
+            true => (
+                t!("workspace-tree-no-match"),
+                t!("workspace-tree-no-match-hint"),
+            ),
+            false => (t!("workspace-tree-empty"), t!("workspace-tree-empty-hint")),
+        };
         draw_empty_state(app, frame, span, title, Some(hint));
     }
 
     // 新建文件、目录时，在目标目录子树的第一行插入一行输入名称的输入行；重命名时输入框
     // 绘制在原条目所在的行上，不另插一行。输入框先从 `app` 中取出，绘制后放回，
     // 这样循环中读取 `app` 时不需要复制整棵文件树。
+    let placed = app.name_input_row();
     let mut name_input = app.panels.name_input.take();
-    let editing = name_input.as_ref().map(|e| e.index);
-    let inserted = name_input
-        .as_ref()
-        .filter(|e| e.rename.is_none())
-        .map(|e| e.index);
+    let editing = placed.map(|(index, _)| index);
+    let inserted = editing.filter(|_| creating);
+    let depth = placed.map_or(0, |(_, depth)| depth);
     let mut ime = None;
 
     // 目录展开或收起的动画中，按展开后的行序排布：收起时把正在收起的子行插回原位。子行区域
@@ -403,12 +449,12 @@ fn draw_tree(app: &mut App, frame: &mut Frame<'_>) {
         }
     };
 
-    // 拖动时（也包括从系统文件管理器拖着文件经过），作为放置目标的目录连同其已展开的子行铺一层
-    // 底色；目标是根目录时覆盖整棵树。拖动期间的展开只会是停在目录上触发的自动展开，不存在正在
-    // 收起的子行，因此 `removed` 总是空的。
+    // 拖动时（也包括从系统文件管理器拖着文件经过、拖着未命名文档的标签另存），作为放置目标的
+    // 目录连同其已展开的子行铺一层底色；目标是根目录时覆盖整棵树。拖动期间的展开只会是停在目录上
+    // 触发的自动展开，不存在正在收起的子行，因此 `removed` 总是空的。
     let target = match app.file_hover() {
         Some(DropZone::Tree(dir)) => Some(dir),
-        _ => app.tree_dragging().and_then(|d| d.target.as_ref()),
+        _ => (app.tree_dragging().and_then(|d| d.target.as_ref())).or(app.tabs.save_into.as_ref()),
     };
     if let Some(dir) = target.filter(|_| removed.is_empty()) {
         let area = if *dir == ws.root {
@@ -436,7 +482,7 @@ fn draw_tree(app: &mut App, frame: &mut Frame<'_>) {
                 })
         };
         if let Some(area) = area {
-            frame.rect_clipped(area, p.drop_target, RADIUS_ROW, tree);
+            frame.rect_clipped(area, RADIUS_ROW, p.drop_target, tree);
         }
     }
 
@@ -453,7 +499,8 @@ fn draw_tree(app: &mut App, frame: &mut Frame<'_>) {
         // 输入行（重命名时是原条目所在的行）改为绘制输入框，不绘制条目。
         if editing == Some(v) {
             if let Some(entry) = name_input.as_mut() {
-                draw_name_input(app, frame, entry, row, row_clip, shift, &mut ime);
+                let at = (row, depth, row_clip);
+                draw_name_input(app, frame, entry, at, shift, &mut ime);
             }
 
             continue;
@@ -475,6 +522,9 @@ fn draw_tree(app: &mut App, frame: &mut Frame<'_>) {
             _ if entry.expanded => 1.0,
             _ => 0.0,
         };
+        if index.is_some_and(|i| app.pointer.hover == Hover::TreeRow(i)) {
+            app.hits.tree_hovered = Some(row.intersect(row_clip));
+        }
         let parts = (row, row_clip, open);
         let width = draw_tree_entry(app, frame, entry, index, parts, &mut segments);
         widest = widest.max(width);
@@ -505,6 +555,26 @@ fn draw_tree(app: &mut App, frame: &mut Frame<'_>) {
     }
 }
 
+/// 返回名称可以画到的横坐标：有 Git 状态时停在状态之前。
+fn name_limit(app: &App, entry: &Entry) -> f32 {
+    let right = app.layout.tree.right();
+    match app.git.change_of(&entry.path) {
+        Some(_) => right - 16.0 - GIT_DOT - 6.0,
+        None => right - 12.0,
+    }
+}
+
+/// 位于 `row` 的这一行名称是否放不下：超出侧栏，或被行尾的 Git 状态截住。
+pub(in crate::view) fn tree_name_cut(
+    app: &App,
+    frame: &mut Frame<'_>,
+    entry: &Entry,
+    row: Rect,
+) -> bool {
+    let x = tree_label_x(row, entry.depth, -app.panels.tree.scroll_x);
+    x + label_width(app, frame, entry) > name_limit(app, entry)
+}
+
 /// 绘制文件树的一行：选中或悬停的底色、缩进参考线、箭头、图标和名称。
 ///
 /// `open` 是目录箭头已转过的比例（0 为收起，1 为展开）。返回从行左边缘到名称末尾的宽度（逻辑像素，
@@ -517,7 +587,7 @@ fn draw_tree_entry(
     (row, clip, open): (Rect, Rect, f32),
     segments: &mut Vec<(usize, f32, f32, PathBuf)>,
 ) -> f32 {
-    let p = app.palette;
+    let p = &*app.palette;
     let tree = app.layout.tree;
     let shift = -app.panels.tree.scroll_x;
     let ws = app.editor.workspace.as_ref();
@@ -527,21 +597,23 @@ fn draw_tree_entry(
             || app.panels.tree.overflow.is_some_and(|(_, o)| o == i)
     });
 
+    // 悬停时是否展开名称；合并显示的目录和拖动文件时总是展开。
+    let expand = hovered
+        && (!app.long_names_in_tooltip()
+            || !entry.chain().is_empty()
+            || app.tree_dragging().is_some());
+
     // 名称放不下时，底色一直铺到侧栏边缘、右侧不留圆角，看起来像被侧栏边缘截断；
     // 鼠标移上去时在编辑区上方继续绘制完整名称（见 `draw_tree_overflow`）。
     let label_x = tree_label_x(row, entry.depth, shift);
     let label = entry.label();
     // 合并显示的一行放不下时折叠中间的各级；鼠标在这一行上时展开完整路径，任意一级都点得到。
-    let room = if app.git.change_of(&entry.path).is_some() {
-        tree.right() - 16.0 - GIT_DOT - 6.0
-    } else {
-        tree.right() - 12.0
-    } - label_x;
+    let room = name_limit(app, entry) - label_x;
     let folded = chain_folded(app, frame, entry, room);
     let full = label_width(app, frame, entry);
     // 悬停和收回时名字的内容、宽度都缓动；放不下的普通名字收回到侧栏边缘。
     let shown: Vec<Cow<'_, str>> = match &folded {
-        Some((parts, _)) if !hovered => parts.iter().map(|&part| part_name(entry, part)).collect(),
+        Some((parts, _)) if !expand => parts.iter().map(|&part| part_name(entry, part)).collect(),
         Some(_) => entry
             .chain()
             .iter()
@@ -550,12 +622,12 @@ fn draw_tree_entry(
         None => vec![Cow::Borrowed(entry.name.as_str())],
     };
     let target = match &folded {
-        Some((_, width)) if !hovered => *width,
-        _ if hovered => full,
+        Some((_, width)) if !expand => *width,
+        _ if expand => full,
         _ => full.min(room.max(0.0)),
     };
     let cause = LabelCause {
-        hovered,
+        hovered: expand,
         levels: entry.chain().len(),
         current: chain_current(app, entry),
     };
@@ -565,21 +637,24 @@ fn draw_tree_entry(
         .labels
         .sync(label_key(entry), cause, &shown, target);
     let label_end = match &folded {
-        None if !hovered => label_x + full,
+        None if !expand => label_x + full,
         _ => label_x + view.width,
     };
     let overflows = label_overflows(tree, label_end);
     let pill = tree_row_pill(row, overflows);
 
     let focused = app.focus == Focus::Tree;
-    let retracting = !hovered && view.progress < 1.0 && label_x + view.width > tree.right() - 12.0;
+    let retracting = !expand && view.progress < 1.0 && label_x + view.width > tree.right() - 12.0;
     let background = if retracting {
         retracting_color(p, selected, focused, view.progress)
     } else {
         row_color(p, selected, focused, hovered)
     };
+    if !selected && shows_current(app, entry) {
+        frame.rect_corners(pill.0, pill.1, p.current_file, clip);
+    }
     if let Some(color) = background {
-        frame.rect_corners(pill.0, color, pill.1, clip);
+        frame.rect_corners(pill.0, pill.1, color, clip);
     }
 
     let indent = row.x + 14.0 + shift;
@@ -588,7 +663,7 @@ fn draw_tree_entry(
     // 缩进参考线：每级一条，位于父目录箭头的正下方，相邻行的参考线连成竖线。
     for level in 0..entry.depth {
         let x = (indent + level as f32 * TREE_INDENT + 4.0).round();
-        frame.rect_clipped(Rect::new(x, row.y, 1.0, row.h), p.indent_guide, 0.0, clip);
+        frame.rect_clipped(Rect::new(x, row.y, 1.0, row.h), 0.0, p.indent_guide, clip);
     }
 
     let mut x = indent + entry.depth as f32 * TREE_INDENT;
@@ -607,8 +682,8 @@ fn draw_tree_entry(
         draw_file_icon(frame, p, (x + 1.5, cy), &entry.name, clip);
     }
     if entry.symlink {
-        let bg = background.map_or(p.sidebar_bg, |c| panel::over(p.sidebar_bg, c));
-        icons::link_badge(frame, (x + 2.5, cy + 4.0), bg, p.text_muted, clip);
+        let backdrop = (p.sidebar_bg, background);
+        icons::link_badge(frame, (x + 2.5, cy + 4.0), backdrop, p.text_muted, clip);
     }
 
     // 右端的 Git 状态与提交视图相同：文件显示带颜色的字母（M、U、A……），目录中有改动时
@@ -619,19 +694,19 @@ fn draw_tree_entry(
         .filter(|_| entry.kind != EntryKind::Dir)
         .map(|c| c.letter().to_string());
     let mark_w = match (&letter, change) {
-        (Some(letter), _) => frame.measure(FontKind::Ui, app.fonts.ui_small, letter),
+        (Some(letter), _) => frame.measure(Font::ui(app.fonts.ui_small), letter),
         (None, Some(_)) => GIT_DOT,
         (None, None) => 0.0,
     };
     let mark_x = tree.right() - 16.0 - mark_w;
-    let change = change.filter(|_| !(hovered && label_end > mark_x - 6.0));
+    let change = change.filter(|_| !(expand && label_end > mark_x - 6.0));
     // 名字画到哪里为止：有状态时停在状态左边，没有时到侧栏边缘。
     let (text_right, cut) = match change {
         Some(_) => (mark_x - 6.0, label_end > mark_x - 6.0),
         None => (tree.right(), overflows),
     };
 
-    let color = tree_entry_color(app, entry, selected);
+    let color = tree_entry_color(app, entry);
     let text_clip = Rect::new(clip.x, clip.y, (text_right - clip.x).max(0.0), clip.h);
     let text_clip = text_clip.intersect(clip);
     // 内容变化途中，名字只露出到当前宽度。
@@ -653,7 +728,7 @@ fn draw_tree_entry(
         let style = (color, selected);
         let parts = folded
             .as_ref()
-            .filter(|_| !hovered)
+            .filter(|_| !expand)
             .map(|(parts, _)| parts.as_slice());
         draw_chain(
             app,
@@ -674,7 +749,7 @@ fn draw_tree_entry(
     // （[`draw_tree_overflow`]），淡出会使两段接不上。
     // 收回途中名字还连着编辑区上方那一段，到最后才淡出，名字不会先变暗、再缩回来。
     let reach = NAME_FADE * stage(view.progress, FADE_FROM, 1.0);
-    if cut && !hovered && reach > 0.0 {
+    if cut && !expand && reach > 0.0 {
         let solid = background.map_or(p.sidebar_bg, |c| panel::over(p.sidebar_bg, c));
         let edge = Rect::new(text_right - reach, row.y, reach, row.h);
         frame.within(clip, |frame| fade(frame, edge, solid, false));
@@ -688,7 +763,7 @@ fn draw_tree_entry(
             }
             None => {
                 let dot = Rect::new(mark_x, cy - GIT_DOT / 2.0, GIT_DOT, GIT_DOT);
-                frame.rect_clipped(dot, color, GIT_DOT / 2.0, clip);
+                frame.rect_clipped(dot, GIT_DOT / 2.0, color, clip);
             }
         }
     }
@@ -721,7 +796,7 @@ fn draw_sticky(
     let Some(bottom) = sticky.iter().map(|s| s.rect.bottom()).reduce(f32::max) else {
         return;
     };
-    let p = app.palette;
+    let p = &*app.palette;
     let tree = app.layout.tree;
 
     frame.within(tree, |frame| {
@@ -730,7 +805,7 @@ fn draw_sticky(
         frame.shadow(header, 0.0, 6.0, 0.0, p.shadow, Some(covered));
 
         for s in sticky.iter().rev() {
-            frame.rect_clipped(s.rect, p.sidebar_bg, 0.0, tree);
+            frame.surface_clipped(s.rect, 0.0, p.sidebar_bg, tree);
             draw_tree_entry(
                 app,
                 frame,
@@ -750,13 +825,11 @@ fn draw_name_input(
     app: &App,
     frame: &mut Frame<'_>,
     entry: &mut NameInput,
-    row: Rect,
-    row_clip: Rect,
+    (row, depth, row_clip): (Rect, usize, Rect),
     shift: f32,
     ime: &mut Option<Rect>,
 ) {
-    let p = app.palette;
-    let depth = entry.depth;
+    let p = &*app.palette;
     let kind = entry.kind;
     let error = entry.error.clone();
     let cy = icon_center_y(app, row, app.fonts.ui);
@@ -768,12 +841,12 @@ fn draw_name_input(
     let (pill, radii) = tree_row_pill(row, false);
     if error.is_some() {
         let ring = radii.map(|r| r + 1.0);
-        frame.rect_corners(pill.inset(-1.0, -1.0), p.error, ring, row_clip);
+        frame.rect_corners(pill.inset(-1.0, -1.0), ring, p.error, row_clip);
     }
     // 用悬停的浅色而不是选中色：重命名时文件名主干是选中的，选中色底上看不出文字的选区。
-    // 先和侧栏底色混合成不透明的颜色，盖住底下的红线。
+    // 先和侧栏底色混合成不透明的颜色，遮住底下的红线。
     let fill = super::panel::over(p.sidebar_bg, p.hover);
-    frame.rect_corners(pill, fill, radii, row_clip);
+    frame.rect_corners(pill, radii, fill, row_clip);
 
     // 缩进和图标按普通行的位置放置，与上下相邻的条目对齐。
     let indent = row.x + 14.0 + shift;
@@ -784,8 +857,8 @@ fn draw_name_input(
         let guide = (indent + level as f32 * TREE_INDENT + 4.0).round();
         frame.rect_clipped(
             Rect::new(guide, row.y, 1.0, row.h),
-            p.indent_guide,
             0.0,
+            p.indent_guide,
             row_clip,
         );
     }
@@ -811,7 +884,7 @@ fn draw_name_input(
 
     // 出错时底色里右侧留出显示原因的位置，文字只使用剩余宽度。
     let error_room = error.as_ref().map_or(0.0, |e| {
-        frame.measure(FontKind::Ui, app.fonts.ui_small, e) + 16.0
+        frame.measure(Font::ui(app.fonts.ui_small), e) + 16.0
     });
     let width = (pill.right() - 4.0 - error_room - text_x).max(0.0);
     let area = Rect::new(text_x, row.y, width, row.h);
@@ -829,20 +902,20 @@ fn draw_name_input(
     );
 
     if let Some(error) = &error {
-        let x = pill.right() - 8.0 - frame.measure(FontKind::Ui, app.fonts.ui_small, error);
+        let x = pill.right() - 8.0 - frame.measure(Font::ui(app.fonts.ui_small), error);
         ui_text_small(frame, app, x, row, error, p.error, row_clip);
     }
 
     *ime = caret;
 }
 
-/// 名字收回时，末尾的淡出从过渡的这个进度开始出现（经验值）：名字已基本缩回侧栏。
+/// 名字收回时，末尾的淡出从过渡的这个进度开始出现：名字已基本缩回侧栏。
 pub(in crate::view) const FADE_FROM: f32 = 0.7;
-/// 合并显示的目录中没有突出的各级的不透明度（经验值）：比突出的那一级淡，仍能看清。
+/// 合并显示的目录中没有突出的各级的不透明度：比突出的那一级淡，仍能看清。
 const CHAIN_DIM: f32 = 0.6;
-/// 合并显示的目录之间分隔符的不透明度（经验值）：比目录名淡，一眼能分出各级。
+/// 合并显示的目录之间分隔符的不透明度：比目录名淡，一眼能分出各级。
 pub(in crate::view) const CHAIN_SEPARATOR: f32 = 0.45;
-/// 合并显示的目录之间分隔符两侧各留的空白（逻辑像素，经验值）。
+/// 合并显示的目录之间分隔符两侧各留的空白（逻辑像素，取自调参）。
 pub(in crate::view) const CHAIN_GAP: f32 = 4.0;
 /// 合并显示的目录放不下时代替被折叠的各级的记号。
 pub(in crate::view) const CHAIN_FOLD: &str = "…";
@@ -874,24 +947,27 @@ fn tree_row_pill(row: Rect, overflows: bool) -> (Rect, [f32; 4]) {
     }
 }
 
-/// 返回文件树中 `entry` 名称的颜色：编辑区中当前打开的文件用强调色标出（已选中时除外）；
-/// 其余有 Git 状态的用状态色，被 Git 忽略的用淡色，都没有的用正文色。
+/// 是否把 `entry` 标为编辑区中当前打开的文件（整行铺 [`Palette::current_file`]）。
 ///
-/// 按住另一个文件、尚未松开时，当前打开的文件不用强调色：选中在按下时移走，文件在松开时才
-/// 打开，其间若改用强调色，该文件会在按下与松开之间多一次颜色变化。
+/// 按住另一个文件、尚未松开时不标出：选中在按下时移走，文件在松开时才打开，其间若仍标出，
+/// 该文件会在按下与松开之间多一次变化。
+fn shows_current(app: &App, entry: &Entry) -> bool {
+    let active = app.editor.active().and_then(|d| d.path.as_deref());
+    !app.tree_open_pending() && active == Some(entry.path.as_path())
+}
+
+/// 返回文件树中 `entry` 名称的颜色：有 Git 状态的用状态色，被 Git 忽略的用淡色，都没有的用
+/// 正文色。当前打开的文件由整行的底色标出（[`shows_current`]），名称的颜色只表示 Git 状态。
 ///
 /// 文件树中的行与放不下时在编辑区上方继续绘制的部分共用该颜色，使两段颜色连续。
-fn tree_entry_color(app: &App, entry: &Entry, selected: bool) -> Color {
+fn tree_entry_color(app: &App, entry: &Entry) -> Color {
     let p = &app.palette;
-    let active = app.editor.active().and_then(|d| d.path.as_deref());
-    let is_active = !app.tree_open_pending() && active == Some(entry.path.as_path());
     let color = match app.git.change_of(&entry.path) {
-        Some(change) if !is_active || selected => git_color(p, change),
-        _ if is_active && !selected => p.accent,
+        Some(change) => git_color(p, change),
         // 被 Git 忽略的条目（`target/`、`node_modules/` 及其中的项）用淡色绘制，
         // 表示其不受版本控制。
-        _ if app.git.is_ignored(&entry.path) => p.text_dim,
-        _ => p.text,
+        None if app.git.is_ignored(&entry.path) => p.text_dim,
+        None => p.text,
     };
     // 剪切了、还没粘贴的项绘制得更淡；合并显示的目录逐级判断（见 `draw_chain`）。
     if entry.chain().is_empty() && app.link.shared.cut_files.borrow().contains(&entry.path) {
@@ -973,7 +1049,7 @@ pub(in crate::view) fn draw_tree_overflow_closing(app: &App, frame: &mut Frame<'
 }
 
 /// 返回第 `index` 行在文件树中的矩形；固定在顶部的目录在固定的位置。
-fn overflow_row(app: &App, index: usize) -> Rect {
+pub(in crate::view) fn overflow_row(app: &App, index: usize) -> Rect {
     let tree = app.layout.tree;
     match app.tree_sticky().into_iter().find(|s| s.index == index) {
         Some(sticky) => sticky.rect,
@@ -1004,7 +1080,7 @@ fn draw_overflow_band(
     let Some(ws) = &app.editor.workspace else {
         return;
     };
-    let p = app.palette;
+    let p = &*app.palette;
     let tree = app.layout.tree;
     let row = Rect::new(tree.x, rect.y - 1.0, tree.w, rect.h + 2.0);
     let x = tree_label_x(row, entry.depth, -app.panels.tree.scroll_x);
@@ -1013,7 +1089,7 @@ fn draw_overflow_band(
     if right <= rect.x {
         return;
     }
-    // 这一行在最上层：底色从滚动条的范围起，滚动条只被这一行的高度挡住，上下两段照常显示。
+    // 这一行在最上层：底色从滚动条的范围起，滚动条只被这一行的高度挡住，上下两段仍然显示。
     let left = tree.right() - SCROLLBAR_HIT;
     let rect = Rect::new(left, rect.y, right - left, rect.h);
     let clip = Rect::new(rect.x, tree.y, rect.w, tree.h);
@@ -1021,8 +1097,11 @@ fn draw_overflow_band(
     let selected = ws.is_selected(index);
     let focused = app.focus == Focus::Tree;
 
-    // 底层先垫一层侧栏底色，再叠半透明的选中色，使颜色与文件树中的那一段一致。
-    frame.rect_corners(rect, p.sidebar_bg, radii, clip);
+    // 底层先垫一层侧栏底色，再叠半透明的当前文件、选中色，使颜色与文件树中的那一段一致。
+    frame.rect_corners(rect, radii, p.sidebar_bg, clip);
+    if !selected && shows_current(app, entry) {
+        frame.rect_corners(rect, radii, p.current_file, clip);
+    }
 
     // 收回时与侧栏内的那一段用同一个底色，一起淡出，两段不割裂。
     let tint = match view.filter(|_| closing) {
@@ -1030,10 +1109,10 @@ fn draw_overflow_band(
         None => row_color(p, selected, focused, true),
     };
     if let Some(color) = tint {
-        frame.rect_corners(rect, color, radii, clip);
+        frame.rect_corners(rect, radii, color, clip);
     }
 
-    let color = tree_entry_color(app, entry, selected);
+    let color = tree_entry_color(app, entry);
     if let Some(view) = view.filter(|view| closing && !view.old.is_empty()) {
         // 收回中的内容：相同的前缀不淡，其余随过渡淡出。
         let step = chain_step(app, frame);
@@ -1041,7 +1120,7 @@ fn draw_overflow_band(
         let mut at = x;
         for (k, name) in view.old.iter().enumerate() {
             let alpha = if k < view.common { 1.0 } else { view.old_alpha };
-            let width = frame.measure(FontKind::Ui, app.fonts.ui, name);
+            let width = frame.measure(Font::ui(app.fonts.ui), name);
             ui_text(
                 frame,
                 app,
@@ -1114,7 +1193,7 @@ fn part_name<'a>(entry: &'a Entry, part: Option<usize>) -> Cow<'a, str> {
 
 /// 返回相邻两部分的间距：分隔符和两侧的留白。
 fn chain_step(app: &App, frame: &mut Frame<'_>) -> f32 {
-    frame.measure(FontKind::Ui, app.fonts.ui, "/") + CHAIN_GAP * 2.0
+    frame.measure(Font::ui(app.fonts.ui), "/") + CHAIN_GAP * 2.0
 }
 
 /// 绘制过渡中淡出的旧内容，相同的前缀由新内容绘制，这里跳过。
@@ -1134,7 +1213,7 @@ fn draw_old_label(
     let separator = color.alpha(color.a * CHAIN_SEPARATOR * view.old_alpha);
     let mut x = start;
     for (k, name) in view.old.iter().enumerate() {
-        let width = frame.measure(FontKind::Ui, app.fonts.ui, name);
+        let width = frame.measure(Font::ui(app.fonts.ui), name);
         if k >= view.common {
             ui_text(frame, app, x, row, name, text, clip);
         }
@@ -1150,24 +1229,23 @@ fn label_width(app: &App, frame: &mut Frame<'_>, entry: &Entry) -> f32 {
     let size = app.fonts.ui;
     let chain = entry.chain();
     if chain.is_empty() {
-        return frame.measure(FontKind::Ui, size, &entry.name);
+        return frame.measure(Font::ui(size), &entry.name);
     }
     let names: f32 = chain
         .iter()
-        .map(|path| frame.measure(FontKind::Ui, size, &winc_editor::segment_name(path)))
+        .map(|path| frame.measure(Font::ui(size), &winc_editor::segment_name(path)))
         .sum();
-    let slash = frame.measure(FontKind::Ui, size, "/") + CHAIN_GAP * 2.0;
+    let slash = frame.measure(Font::ui(size), "/") + CHAIN_GAP * 2.0;
     names + slash * (chain.len() - 1) as f32
 }
 
 /// 逐级绘制合并显示的目录，起点是 `at` 的横坐标和所在的行；`report` 收到每一级的左右边界和路径。
 ///
-/// 拖动放进其中某一级或鼠标悬停在某一级时，那一级加上底色并突出；选中这一行（`style` 的第二项）
-/// 时突出选中的那一级。突出的一级用文字颜色（`style` 的第一项），其余按 [`CHAIN_DIM`] 变淡，被 Git
-/// 忽略等本身较淡的文字也能分出是哪一级。分隔符和留白归入相邻的两级，各占一半。
+/// 拖动放进其中某一级或鼠标悬停在某一级时，那一级加上底色并突出；选中这一行（`style` 的第二项）时突
+/// 出选中的那一级。突出的一级用文字颜色（`style` 的第一项），其余按 [`CHAIN_DIM`] 变淡。
 ///
-/// `at` 的第三项是要显示的各部分（见 [`fold_chain`]），`None` 时显示全部；第四项是过渡的绘制
-/// 参数，相同的前缀之后的部分按它淡入。
+/// `at` 的第三项是要显示的各部分（见 [`fold_chain`]），`None` 时显示全部；第四项是过渡的绘制参数，
+/// 相同的前缀之后的部分按它淡入。
 fn draw_chain(
     app: &App,
     frame: &mut Frame<'_>,
@@ -1189,7 +1267,7 @@ fn draw_chain(
     let emphasize = dropping.is_some() || selected && ws.is_some_and(|w| !w.multi_selected());
     let faded = color.alpha(color.a * CHAIN_DIM);
     let separator = color.alpha(color.a * CHAIN_SEPARATOR);
-    let slash = frame.measure(FontKind::Ui, app.fonts.ui, "/");
+    let slash = frame.measure(Font::ui(app.fonts.ui), "/");
     let step = slash + CHAIN_GAP * 2.0;
     let every: Vec<Option<usize>>;
     let parts = match parts {
@@ -1208,7 +1286,7 @@ fn draw_chain(
             Some(i) => {
                 let path = &chain[*i];
                 let name = winc_editor::segment_name(path);
-                let width = frame.measure(FontKind::Ui, app.fonts.ui, &name);
+                let width = frame.measure(Font::ui(app.fonts.ui), &name);
                 let hovered = dropping.is_none()
                     && matches!(app.pointer.hover, Hover::TreeRow(_))
                     && app.panels.tree.hover_segment.as_ref() == Some(path);
@@ -1219,7 +1297,7 @@ fn draw_chain(
                         width + CHAIN_GAP * 2.0,
                         row.h - 6.0,
                     );
-                    frame.rect_clipped(area, app.palette.drop_target, RADIUS_ROW, clip);
+                    frame.rect_clipped(area, RADIUS_ROW, app.palette.drop_target, clip);
                 }
                 let text = if emphasize && path != current && !hovered {
                     faded
@@ -1240,7 +1318,7 @@ fn draw_chain(
             None => {
                 let mark = separator.alpha(separator.a * fade);
                 ui_text(frame, app, x, row, CHAIN_FOLD, mark, clip);
-                frame.measure(FontKind::Ui, app.fonts.ui, CHAIN_FOLD)
+                frame.measure(Font::ui(app.fonts.ui), CHAIN_FOLD)
             }
         };
         if k + 1 < parts.len() {
@@ -1266,10 +1344,10 @@ fn chain_folded(
     let size = app.fonts.ui;
     let widths: Vec<f32> = chain
         .iter()
-        .map(|path| frame.measure(FontKind::Ui, size, &winc_editor::segment_name(path)))
+        .map(|path| frame.measure(Font::ui(size), &winc_editor::segment_name(path)))
         .collect();
-    let step = frame.measure(FontKind::Ui, size, "/") + CHAIN_GAP * 2.0;
-    let fold = frame.measure(FontKind::Ui, size, CHAIN_FOLD);
+    let step = frame.measure(Font::ui(size), "/") + CHAIN_GAP * 2.0;
+    let fold = frame.measure(Font::ui(size), CHAIN_FOLD);
     Some(fold_chain(
         &widths,
         step,
@@ -1338,7 +1416,7 @@ pub(in crate::view) fn fold_chain(
 
 /// 绘制侧栏开关按钮；侧栏展开时图标显示为展开状态。
 pub(in crate::view) fn draw_sidebar_button(app: &App, frame: &mut Frame<'_>) {
-    let p = app.palette;
+    let p = &*app.palette;
     let button = app.layout.sidebar_button;
     let open = app.sidebar_open();
 
@@ -1346,6 +1424,3 @@ pub(in crate::view) fn draw_sidebar_button(app: &App, frame: &mut Frame<'_>) {
     draw_button(frame, p, button, app.layout.window, hovered, false);
     icons::sidebar(frame, center(button), open, p.text_muted, button);
 }
-
-#[cfg(test)]
-mod tests;

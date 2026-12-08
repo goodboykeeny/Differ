@@ -5,20 +5,21 @@
 //! 见 `winc_pty::protocol::Block`。没有 shell 集成时没有块，这些都不出现：跳转和折叠什么也
 //! 不做，F8 仍然发给程序。
 
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use winc_i18n::t;
 use winc_pty::input::{self, Key as TermKey, Mods};
-use winc_pty::protocol::{Block, Line, Modes};
+use winc_pty::protocol::{Block, Line, Modes, ProgramStatus, StatusState};
 
 use super::locate::locations;
 use super::tab::{Point, Selection, Unit};
 use super::{App, Focus, Request};
 use crate::app::NoticeKind;
 
-/// 运行超过该时长的命令结束时提醒（毫秒，经验值）：更短的命令提醒过于频繁，反而打断操作。
+/// 运行超过该时长的命令结束时提醒（毫秒）：更短的命令提醒过于频繁，反而打断操作。
 const LONG_COMMAND: u32 = 10_000;
-/// F8 最多查看失败命令输出的行数（行，经验值）：只认输出开头这段里的报错位置，1 万行输出
+/// F8 最多查看失败命令输出的行数（行）：只认输出开头这段里的报错位置，1 万行输出
 /// 里的报错通常都在靠前的部分。
 const ERROR_LINES: u64 = 20_000;
 
@@ -132,6 +133,7 @@ impl App {
         }
         for block in finished {
             self.terminal_command_finished(index, &block);
+            self.run_block_finished(id, &block);
         }
         self.fetch_terminal_history();
     }
@@ -144,7 +146,7 @@ impl App {
         let failed = failed_with_output(block);
         let t = &mut self.terminal;
         // 窗口不在前台但面板上就是这个标签时不用点：回来时看到的就是它。
-        if !(t.open && t.active == index) {
+        if !(t.group_shown(t.group_at) && t.active == index) {
             t.tabs[index].unseen = Some(failed);
         }
         if self.window.focused || block.duration.is_none_or(|d| d < LONG_COMMAND) {
@@ -181,14 +183,51 @@ impl App {
         let Some(index) = t.index_of(id) else {
             return;
         };
-        let seen = t.open && t.active == index && self.window.focused;
+        let seen = t.group_shown(t.group_at) && t.active == index && self.window.focused;
         if seen && message.is_none() {
             return;
         }
-        if !(t.open && t.active == index) {
+        if !(t.group_shown(t.group_at) && t.active == index) {
             let tab = &mut t.tabs[index];
             tab.unseen = Some(tab.unseen == Some(true));
         }
+        self.terminal_notice(message);
+    }
+
+    /// 程序报告的状态变了（OSC 7501）：记在标签上（见 [`TermTab::mark`]）。转为等用户处理或
+    /// 出错、用户又没在看这个标签时提示，提示的方式同 [`Self::terminal_alert`]。
+    ///
+    /// [`TermTab::mark`]: super::TermTab::mark
+    pub(in crate::app) fn terminal_status(&mut self, id: u16, status: Option<ProgramStatus>) {
+        let t = &mut self.terminal;
+        let Some(index) = t.index_of(id) else {
+            return;
+        };
+        // 拆分的标签里不在前台的终端看不到。
+        let foreground = t.tabs[index].id == id;
+        let seen =
+            foreground && t.group_shown(t.group_at) && t.active == index && self.window.focused;
+        let Some(tab) = t.by_id(id) else {
+            return;
+        };
+        let before = tab.status.as_ref().map(|s| s.state);
+        let after = status.as_ref().map(|s| s.state);
+        // 新报告的完成、出错要用户看到才算看过。
+        tab.status_seen = seen;
+        tab.status = status;
+        let urgent = matches!(after, Some(StatusState::Blocked | StatusState::Error));
+        if urgent && after != before && !seen {
+            let message = tab.status_text();
+            self.terminal_notice(message);
+        } else {
+            self.request_redraw();
+        }
+    }
+
+    /// 终端里的程序要用户知道的事：窗口在前台时直接提示，不在时程序坞图标跳一次，回到窗口时
+    /// 提示。
+    fn terminal_notice(&mut self, message: Option<String>) {
+        let t = &mut self.terminal;
         if self.window.focused {
             if let Some(message) = message {
                 self.notify(NoticeKind::Info, message);
@@ -211,10 +250,10 @@ impl App {
             self.notify(NoticeKind::Info, message);
         }
         let t = &mut self.terminal;
-        if t.open
+        if t.group_shown(t.group_at)
             && let Some(tab) = t.tabs.get_mut(t.active)
         {
-            tab.unseen = None;
+            tab.mark_seen();
         }
     }
 
@@ -288,7 +327,7 @@ impl App {
         self.request_redraw();
     }
 
-    /// 点了第 `block` 个块的色带：折起或展开它的输出；按住 ⇧ 时选中整块输出，之后可以 ⌘C 复制。
+    /// 点击第 `block` 个块的色带：折起或展开它的输出；按住 ⇧ 时选中整块输出，之后可以 ⌘C 复制。
     pub(in crate::app) fn click_terminal_band(&mut self, block: usize) {
         let shift = self.pointer.modifiers.shift_key();
         let Some(tab) = self.terminal.tab_mut() else {
@@ -458,14 +497,11 @@ impl App {
             return;
         };
         // 打开的目录在远端主机上或位于 WSL 发行版中时，命令报告的绝对路径属于那里。
-        let local = |path| match &root {
-            Some(root) => super::helper::terminal_path(root, path),
-            None => path,
-        };
+        let local = |path| super::helper::reported_path(root.as_deref(), path);
         let cwd = if block.cwd.is_empty() {
             root.clone()
         } else {
-            Some(local(path_from_bytes(&block.cwd)))
+            local(path_from_bytes(&block.cwd))
         };
         let (output, end) = (
             block.output.unwrap_or_default(),
@@ -481,22 +517,23 @@ impl App {
             .enumerate()
             .map(|(r, line)| (tab.history.1 + r as u64, line));
         let mut spots: Vec<Spot> = Vec::new();
+        // 已经记下的（文件，行号）：输出可以有上万处位置，逐个与已有的比较耗时为平方级。
+        let mut seen: HashSet<(PathBuf, usize)> = HashSet::new();
         for (number, line) in history.chain(screen) {
             if number < output || number >= end {
                 continue;
             }
             for found in locations(line, false) {
                 let Some(line_no) = found.line else { continue };
-                let path = local(PathBuf::from(&found.path));
+                let Some(path) = local(PathBuf::from(&found.path)) else {
+                    continue;
+                };
                 let path = match (&cwd, path.is_absolute()) {
                     (Some(cwd), false) => cwd.join(path),
                     _ => path,
                 };
                 // 同一个位置报多次（rustc 的 `-->` 加上下面的注释）只算一处。
-                if spots
-                    .iter()
-                    .any(|s| s.path == path && s.line + 1 == line_no)
-                {
+                if !seen.insert((path.clone(), line_no)) {
                     continue;
                 }
                 let point = |col| Point { line: number, col };
@@ -510,7 +547,12 @@ impl App {
             }
         }
         // 不是文件的位置不算（见 [`App::terminal_target`]）。
-        spots.retain(|spot| self.terminal_target(&spot.path, true) && !self.is_folder(&spot.path));
+        // 同一个文件通常报很多处：每个文件只查一次磁盘。
+        let mut files: HashMap<PathBuf, bool> = HashMap::new();
+        spots.retain(|spot| {
+            let is_file = || self.terminal_target(&spot.path, true) && !self.is_folder(&spot.path);
+            *files.entry(spot.path.clone()).or_insert_with(is_file)
+        });
         let t = &mut self.terminal;
         if spots.is_empty() {
             t.errors = None;

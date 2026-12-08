@@ -4,7 +4,7 @@
 //! 同目录的 `OpenConsole.exe` 中运行，各系统上行为一致。文件缺失、无法加载或创建失败时使用系统
 //! 接口；环境变量 `WINC_SYSTEM_CONPTY=1` 强制使用系统接口，用于排查问题。
 //!
-//! 系统接口在运行时取：Windows 10 1809 以前没有，本程序照样能启动，新建终端时报错。
+//! 系统接口在运行时取：Windows 10 1809 以前没有，本程序仍能启动，新建终端时报错。
 
 use std::io;
 use std::os::windows::ffi::OsStrExt;
@@ -34,6 +34,9 @@ pub(super) struct Api {
     pub(super) resize: Resize,
     pub(super) close: Close,
     flags: u32,
+    /// 改完尺寸后是否按新尺寸重画整个视口：系统接口会，盖掉终端拉回屏幕的回滚行；发布的版本
+    /// 不会。
+    pub(super) repaints_on_resize: bool,
 }
 
 /// 新建伪终端，返回它和创建它的接口；发布的版本创建失败时改用系统接口。
@@ -90,6 +93,7 @@ fn system() -> Option<Api> {
             resize: std::mem::transmute::<unsafe extern "system" fn() -> isize, Resize>(resize),
             close: std::mem::transmute::<unsafe extern "system" fn() -> isize, Close>(close),
             flags: 0,
+            repaints_on_resize: true,
         })
     }
 }
@@ -141,6 +145,7 @@ fn load() -> Option<Api> {
             resize: std::mem::transmute::<unsafe extern "system" fn() -> isize, Resize>(resize),
             close: std::mem::transmute::<unsafe extern "system" fn() -> isize, Close>(close),
             flags: PSEUDOCONSOLE_GLYPH_WIDTH_GRAPHEMES,
+            repaints_on_resize: false,
         })
     }
 }

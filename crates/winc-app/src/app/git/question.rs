@@ -49,6 +49,8 @@ pub(crate) struct QuestionView {
     pub inputs: Vec<QuestionInput>,
     /// 主按钮的文字。
     pub confirm: &'static str,
+    /// 记住答复的勾选框文字；请求不提供记住时不显示。
+    pub remember: &'static str,
 }
 
 /// 无法识别的提示在有输入框时保留的行数（行）：较长的提示折行后通常不超过 3 行。
@@ -73,6 +75,7 @@ impl QuestionView {
                 placeholder: t!("git-go-to-placeholder"),
             }],
             confirm: t!("git-go-to-button"),
+            remember: "",
         }
     }
 
@@ -92,6 +95,7 @@ impl QuestionView {
                 placeholder: t!("git-go-to-placeholder"),
             }],
             confirm: t!("git-compare-button"),
+            remember: "",
         }
     }
 
@@ -107,6 +111,7 @@ impl QuestionView {
                 placeholder: t!("workspace-group-rename-placeholder"),
             }],
             confirm: t!("workspace-group-rename-button"),
+            remember: "",
         }
     }
 
@@ -122,6 +127,23 @@ impl QuestionView {
                 placeholder: t!("git-log-path-placeholder"),
             }],
             confirm: t!("git-log-path-button"),
+            remember: "",
+        }
+    }
+
+    /// 返回手动添加仓库的对话框内容：一个路径输入框。
+    pub(super) fn add_repository() -> Self {
+        Self {
+            title: t!("git-repository-add-title").to_owned(),
+            message: None,
+            message_lines: 0,
+            values: Vec::new(),
+            inputs: vec![QuestionInput {
+                label: t!("git-repository-add-label"),
+                placeholder: t!("git-repository-add-placeholder"),
+            }],
+            confirm: t!("git-repository-add-button"),
+            remember: "",
         }
     }
 
@@ -141,6 +163,7 @@ impl QuestionView {
                 }],
                 inputs: vec![url],
                 confirm: t!("git-remote-save-button"),
+                remember: "",
             },
             None => QuestionView {
                 title: t!("git-remote-add-title").to_owned(),
@@ -149,6 +172,7 @@ impl QuestionView {
                 values: Vec::new(),
                 inputs: vec![input(t!("git-remote-name"), "origin"), url],
                 confirm: t!("git-remote-add-button"),
+                remember: "",
             },
         }
     }
@@ -173,6 +197,7 @@ impl QuestionView {
                 ),
             ],
             confirm: t!("workspace-remote-dialog-connect"),
+            remember: "",
         }
     }
 
@@ -215,6 +240,7 @@ impl QuestionView {
             values: Vec::new(),
             inputs: Vec::new(),
             confirm: t!("git-question-sign-in-button"),
+            remember: t!("git-question-remember"),
         };
         match prompt {
             Prompt::Username { server } => QuestionView {
@@ -246,6 +272,7 @@ impl QuestionView {
                 )],
                 inputs: vec![input(t!("git-question-passphrase"))],
                 confirm: t!("git-question-unlock-button"),
+                remember: t!("git-question-remember-passphrase"),
                 ..base
             },
             Prompt::HostKey {
@@ -370,10 +397,11 @@ impl App {
             reply,
             remember,
         } = question;
-        if let Prompt::Password { server, .. } = &prompt
-            && let Some((known, password)) = self.git.branch.password.take()
-            && known == *server
-        {
+        // 只答复填写它的那个来源：Git 操作和远端连接各问各的，提示的文字来自对方的服务器。
+        let stored = |(from, known, _): &mut (Asker, String, String)| {
+            *from == asker && matches!(&prompt, Prompt::Password { server, .. } if known == server)
+        };
+        if let Some((_, _, password)) = self.git.branch.password.take_if(stored) {
             let _ = reply.send(password);
             return;
         }
@@ -398,6 +426,8 @@ impl App {
             | Prompt::HostKey { .. } => (TextField::masked(), DialogPart::Branch),
         };
         self.git.branch.asking = Some((asker, reply));
+        // 登录密码默认不记住；同一次连接中勾选过的，再次询问时保持勾选。
+        let checked = !matches!(prompt, Prompt::SshPassword { .. }) || self.remote_password_kept();
         let offered = remember.is_some();
         self.git.branch.remember = remember;
         // 远端仓库的操作提出的请求：答复会发到那台主机上，对话框标明它。
@@ -408,9 +438,9 @@ impl App {
             Asker::Remote => None,
         };
         self.show_form_dialog(FormKind::Question(prompt, origin), name, focus);
-        // 「记住密码」借用 `checkout` 一项，默认勾选。
+        // 「记住密码」借用 `checkout` 一项：HTTP(S) 密码默认勾选，SSH 登录密码见 `checked`。
         if let Some(dialog) = &mut self.overlays.form_dialog {
-            dialog.checkout = offered;
+            dialog.checkout = offered && checked;
         }
     }
 
@@ -443,10 +473,22 @@ impl App {
                 return;
             }
             let password = dialog.second.text().replace(['\r', '\n'], "");
-            self.git.branch.password = Some((server.clone(), password));
+            let asker = self.git.branch.asking.as_ref().map(|(asker, _)| *asker);
+            self.git.branch.password = asker.map(|asker| (asker, server.clone(), password));
         }
+        // 远程连接的登录密码：勾选「记住密码」时记下，连接成功后保存。
+        let login = match (prompt, &self.git.branch.asking) {
+            (Prompt::SshPassword { account, host }, Some((Asker::Remote, _))) => {
+                Some(format!("{account}@{host}"))
+            }
+            _ => None,
+        };
+        let chosen = self.git.branch.remember.is_some() && dialog.checkout;
         if let Some(flag) = self.git.branch.remember.take() {
             flag.store(dialog.checkout, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let Some(login) = login {
+            self.keep_remote_password(login, &answer, chosen);
         }
         let asker = self.git.branch.asking.take().map(|(asker, reply)| {
             let _ = reply.send(answer);
@@ -482,6 +524,7 @@ impl App {
 
     /// 连接结束时调用：关闭未答复的对话框，不按用户取消处理。
     pub(in crate::app) fn end_remote_questions(&mut self) {
+        (self.git.branch.password).take_if(|(asker, ..)| *asker == Asker::Remote);
         self.end_questions(Asker::Remote);
     }
 
@@ -499,12 +542,21 @@ impl App {
         }
     }
 
-    /// 报告操作失败：用户取消输入时提示已取消，否则显示 `message` 并提供查看完整输出的按钮。
-    pub(in crate::app) fn report_git_failure(&mut self, what: &str, message: String) {
+    /// 报告在仓库 `root` 中的操作失败：用户取消输入时提示已取消，否则显示 `message` 并提供查看
+    /// 完整输出的按钮；因仓库的配置不可信而被拒绝时改为提供信任的按钮。
+    pub(in crate::app) fn report_git_failure(
+        &mut self,
+        root: Option<&Path>,
+        what: &str,
+        message: String,
+    ) {
         if mem::take(&mut self.git.branch.declined) {
             self.flash(t!("git-op-canceled", what = what));
         } else {
-            self.notify_with(NoticeKind::Error, message, NoticeAction::GitOutput);
+            let action = self
+                .git_trust_action(root)
+                .unwrap_or(NoticeAction::GitOutput);
+            self.notify_with(NoticeKind::Error, message, action);
         }
     }
 

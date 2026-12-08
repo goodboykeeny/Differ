@@ -111,6 +111,51 @@ fn hard_linked_files_are_written_in_place_or_refused() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// 执行 `save_file` 保存 `file`，返回保存后是否仍是原来那一个文件。
+///
+/// Unix 上比较 inode。Windows 上先建一个硬链接：原地写入后该链接看到新内容，改名替换只替换
+/// `file` 这一个名字，链接仍是旧内容。
+fn keeps_identity(file: &Path, save_file: impl FnOnce()) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let before = std::fs::metadata(file).unwrap().ino();
+        save_file();
+        std::fs::metadata(file).unwrap().ino() == before
+    }
+    #[cfg(not(unix))]
+    {
+        let link = file.with_extension("link");
+        std::fs::hard_link(file, &link).unwrap();
+        save_file();
+        let kept = std::fs::read(file).unwrap() == std::fs::read(&link).unwrap();
+        std::fs::remove_file(&link).unwrap();
+        kept
+    }
+}
+
+/// 桌面显示的目录中的已有文件原地写入，仍是原来那一个文件，图标保持原位；其他目录中的文件
+/// 改名替换，换成了新文件。
+#[test]
+fn existing_files_on_the_desktop_are_written_in_place() {
+    let desktop = scratch("desktop");
+    let other = scratch("not-desktop");
+    crate::local::TEST_DESKTOP.set(Some(desktop.clone()));
+    for (dir, in_place) in [(&desktop, true), (&other, false)] {
+        let file = dir.join("note.txt");
+        std::fs::write(&file, "old").unwrap();
+        let kept = keeps_identity(&file, || {
+            save(&file, &in_memory(), |out| out.write_all(b"new")).unwrap();
+        });
+        assert_eq!(std::fs::read(&file).unwrap(), b"new");
+        assert_eq!(kept, in_place, "{}", dir.display());
+        assert_eq!(names(dir), ["note.txt"]);
+    }
+    crate::local::TEST_DESKTOP.set(None);
+    std::fs::remove_dir_all(&desktop).unwrap();
+    std::fs::remove_dir_all(&other).unwrap();
+}
+
 #[test]
 fn the_in_place_preference_and_the_callback_apply_to_existing_files_only() {
     let dir = scratch("options");
@@ -161,4 +206,27 @@ fn virtual_paths_need_a_connection() {
         panic!("{error}");
     };
     assert_eq!(error.kind(), io::ErrorKind::NotConnected);
+}
+
+/// 指向尚不存在的文件的符号链接：在它指向的位置新建，链接本身保留。
+#[cfg(unix)]
+#[test]
+fn saving_through_a_dangling_link_creates_its_target() {
+    let dir = scratch("dangling");
+    let (link, hop, target) = (dir.join("link"), dir.join("hop"), dir.join("sub/real.txt"));
+    std::fs::create_dir(dir.join("sub")).unwrap();
+    // 两层链接，第二层用相对路径。
+    std::os::unix::fs::symlink(&hop, &link).unwrap();
+    std::os::unix::fs::symlink("sub/real.txt", &hop).unwrap();
+    save(&link, &in_memory(), |out| out.write_all(b"hello")).unwrap();
+    assert_eq!(std::fs::read(&target).unwrap(), b"hello");
+    assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+    assert!(std::fs::symlink_metadata(&hop).unwrap().is_symlink());
+
+    // 成环的链接解析不出目标：按原路径处理，不无限循环。
+    let (a, b) = (dir.join("a"), dir.join("b"));
+    std::os::unix::fs::symlink(&b, &a).unwrap();
+    std::os::unix::fs::symlink(&a, &b).unwrap();
+    assert_eq!(link_target(&a), None);
+    let _ = std::fs::remove_dir_all(&dir);
 }

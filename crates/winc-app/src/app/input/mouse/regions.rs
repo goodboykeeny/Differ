@@ -1,11 +1,16 @@
 //! 各区域的点击：全局搜索面板、设置浮层、快速打开、输入框、文件树、编辑区。
 
 use super::*;
+use crate::layout::PanelButton;
 
 impl App {
-    /// 返回侧栏顶部切换按钮和搜索面板中的悬停目标；不在这些位置时返回 `None`。
+    /// 返回侧栏顶部切换按钮、搜索面板和大纲（含编辑区右侧的大纲）中的悬停目标；不在这些位置
+    /// 时返回 `None`。
     pub(super) fn panel_hover_at(&self, x: f32, y: f32) -> Option<Hover> {
         let sidebar = self.layout.sidebar;
+        if self.outline_tab_shown() && self.layout.outline.contains(x, y) {
+            return Some(hit(&self.hits.outline, x, y).map_or(Hover::None, Hover::Outline));
+        }
 
         let spilled = self.in_commit_overflow(x, y) || self.in_result_overflow(x, y);
         if sidebar.right() <= 0.0 || !(sidebar.contains(x, y) || spilled) {
@@ -38,23 +43,29 @@ impl App {
 
         // 提交视图：输入框之外按绘制时记下的位置找。
         if self.commit_shown() && y >= self.panel_rect().y {
-            // 分隔条由 `Target::Splitter` 处理，写全名的那一行除外：该行覆盖在分隔条之上。
-            if self.on_splitter_outside_commit_overflow(x, y) {
+            // 分隔条由 `Target::Splitter` 处理，写全名的那一行除外（见 `on_sidebar_splitter`）。
+            if self.on_sidebar_splitter(x, y) {
                 return None;
             }
             return Some(hit(&self.hits.commit, x, y).map_or(Hover::None, Hover::Commit));
         }
 
         // 面板只负责顶栏以下、分隔条以左的区域；侧栏开关和分隔条由后面的判断处理。写全名的结果行
-        // 覆盖在分隔条和滚动条之上，伸出侧栏的那一段同样属于这一行。
+        // 覆盖在滚动条和分隔条之上，伸出侧栏的那一段同样属于这一行。
         let panel = self.panel_rect();
         let over_overflow = self.over_result_overflow_row(y);
-        let on_splitter =
-            self.panels.sidebar.visible && self.layout.splitter.contains(x, y) && !over_overflow;
+        let on_splitter = self.on_sidebar_splitter(x, y);
         let in_panel = panel.contains(x, y) || self.in_result_overflow(x, y);
 
-        if !self.panel_shown() || !in_panel || on_splitter {
+        if !in_panel || on_splitter {
             return None;
+        }
+        if !self.panel_shown() {
+            return None;
+        }
+        // 没有打开目录、查找内容为空时结果列表的位置上是「打开目录」按钮。
+        if (self.hits.search_open_folder).is_some_and(|rect| rect.contains(x, y)) {
+            return Some(Hover::Panel(PanelButton::OpenFolder));
         }
 
         let parts = self.panel_parts();
@@ -84,28 +95,50 @@ impl App {
     /// 以外时为滑块长度的一半，使滑块跳到鼠标处。不在滚动条上或内容放得下时返回 `None`。
     ///
     /// 可点击的范围与唤出滚动条的范围相同：滚动区域右边 [`SCROLLBAR_HIT`] 以内。
-    pub(super) fn settings_scrollbar_at(&self, x: f32, y: f32) -> Option<f32> {
-        let (area, max) = self.settings_scroll_area();
-        let thumb = settings_thumb(area, self.settings.scroll, max)?;
+    pub(super) fn settings_scrollbar_at(&self, x: f32, y: f32) -> Option<(Scrollbar, f32)> {
+        let layout = self.settings_layout();
+        let (bar, area, scroll, max) = if layout.nav_body.contains(x, y) {
+            (
+                Scrollbar::SettingsNav,
+                layout.nav_body,
+                layout.nav_scroll,
+                layout.nav_max_scroll,
+            )
+        } else {
+            let (area, max) = self.settings_scroll_area();
+            (Scrollbar::Settings, area, self.settings.scroll, max)
+        };
+        let thumb = settings_thumb(area, scroll, max)?;
         if !area.contains(x, y) || x < area.right() - SCROLLBAR_HIT {
             return None;
         }
-        Some(if (thumb.y..thumb.bottom()).contains(&y) {
+        let grab = if (thumb.y..thumb.bottom()).contains(&y) {
             y - thumb.y
         } else {
             thumb.h / 2.0
-        })
+        };
+        Some((bar, grab))
     }
 
     /// 拖动设置页滚动条的滑块到纵坐标 `y`；`grab` 为按下点相对滑块上沿的距离。
-    pub(super) fn drag_settings_scrollbar(&mut self, y: f32, grab: f32) {
-        let (area, max) = self.settings_scroll_area();
+    pub(super) fn drag_settings_scrollbar(&mut self, bar: Scrollbar, y: f32, grab: f32) {
+        let (area, max) = if bar == Scrollbar::SettingsNav {
+            let layout = self.settings_layout();
+            (layout.nav_body, layout.nav_max_scroll)
+        } else {
+            self.settings_scroll_area()
+        };
         let Some(thumb) = settings_thumb(area, 0.0, max) else {
             return;
         };
         let track = settings_track(area);
-        self.settings.scroll = scroll_for_thumb(track.y, track.h, thumb.h, y, grab, max);
-        self.settings.scrolled_at = Some(Instant::now());
+        let scroll = scroll_for_thumb(track.y, track.h, thumb.h, y, grab, max);
+        if bar == Scrollbar::SettingsNav {
+            self.settings.nav_scroll = scroll;
+        } else {
+            self.settings.scroll = scroll;
+            self.settings.scrolled_at = Some(Instant::now());
+        }
         self.request_redraw();
     }
 
@@ -141,15 +174,16 @@ impl App {
 
         // 右边缘的滚动条：没有点到控件时按下即抓住滑块。
         if part.is_none()
-            && let Some(grab) = self.settings_scrollbar_at(x, y)
+            && let Some((bar, grab)) = self.settings_scrollbar_at(x, y)
         {
-            self.grab_scrollbar(Scrollbar::Settings, grab);
+            self.grab_scrollbar(bar, grab);
             return;
         }
 
         match part {
             Some(SettingsPart::Close) => self.close_settings(),
             Some(SettingsPart::Page(page)) => self.settings_show_page(page),
+            Some(SettingsPart::Reset(setting)) => self.settings_reset(setting),
             Some(SettingsPart::Field(setting)) => {
                 self.settings.selected = setting;
                 if editing == Some(setting) {
@@ -194,6 +228,7 @@ impl App {
                 part @ (SettingsPart::KeyRow(_)
                 | SettingsPart::KeyEdit(_)
                 | SettingsPart::KeyReset(_)
+                | SettingsPart::KeyVim(..)
                 | SettingsPart::KeyRemove(_)
                 | SettingsPart::KeySave
                 | SettingsPart::KeyCancel),
@@ -271,7 +306,7 @@ impl App {
         if let Some(index) = parts.row_at(y, self.overlays.picker.scroll)
             && index < self.overlays.picker.hits.len()
         {
-            // 分组标题点了没有反应。
+            // 分组标题点击没有反应。
             if self.picker_row_selectable(index) {
                 self.overlays.picker.selected = index;
                 self.picker_accept();
@@ -281,17 +316,46 @@ impl App {
         true
     }
 
-    /// (`x`, `y`) 是否在分隔条上、且不在提交视图里写全名的那一行上：该行覆盖在分隔条之上，与文件
-    /// 树的处理相同（见 [`App::target_at`]）。
-    fn on_splitter_outside_commit_overflow(&self, x: f32, y: f32) -> bool {
+    /// (`x`, `y`) 是否在可以拖动的侧栏分隔条上。
+    ///
+    /// 写全名的那一行（文件树、改动列表、搜索结果）画在分隔条之上：在这一行的高度内按下作用于
+    /// 这一行，与看到的一致；其他高度仍可拖动分隔条。鼠标从编辑区一侧移到分隔条上时没有行在写
+    /// 全名，分隔条照常可以拖动。
+    pub(super) fn on_sidebar_splitter(&self, x: f32, y: f32) -> bool {
         self.panels.sidebar.visible
             && self.layout.splitter.contains(x, y)
+            && !self.over_tree_overflow_row(y)
             && !self.over_commit_overflow_row(y)
+            && !self.over_result_overflow_row(y)
     }
 
-    /// 是否已处理对侧栏顶部切换按钮或搜索面板的点击。
+    /// 按下大纲中的一处：标题行、箭头、符号行按绘制时记下的位置处理，列表的空白处把焦点交给
+    /// 大纲。
+    fn click_outline(&mut self, x: f32, y: f32) {
+        if let Some(target) = hit(&self.hits.outline, x, y) {
+            // 标题行：松开时（没有拖到辅助栏）才展开或收起，按住拖动可以移到辅助栏。
+            if target == crate::app::OutlineTarget::Header {
+                self.pointer.drag = Drag::AuxTab {
+                    tab: crate::app::AuxTab::Outline,
+                    from: (x, y),
+                    moving: false,
+                };
+                return;
+            }
+            self.press_outline(target);
+        } else if self.outline_list().contains(x, y) {
+            self.focus = Focus::Outline;
+        }
+        self.request_redraw();
+    }
+
+    /// 是否已处理对侧栏顶部切换按钮、搜索面板或大纲（含编辑区右侧的大纲）的点击。
     pub(super) fn click_panel(&mut self, x: f32, y: f32) -> bool {
         let sidebar = self.layout.sidebar;
+        if self.outline_tab_shown() && self.layout.outline.contains(x, y) {
+            self.click_outline(x, y);
+            return true;
+        }
 
         let spilled = self.in_commit_overflow(x, y) || self.in_result_overflow(x, y);
         if sidebar.right() <= 0.0 || !(sidebar.contains(x, y) || spilled) {
@@ -302,7 +366,7 @@ impl App {
         if let Some(view) = hit(&self.sidebar_tabs(), x, y) {
             match view {
                 SidebarView::Files => self.show_files(),
-                SidebarView::Search => self.open_global_search(false),
+                SidebarView::Search => self.show_global_search(false, None),
                 SidebarView::Commit => self.show_commit(),
                 SidebarView::Tasks => self.show_tasks(),
             }
@@ -328,17 +392,12 @@ impl App {
             if self.panels.sidebar.visible && self.layout.splitter.contains(x, y) {
                 return false;
             }
-            if let Some(target) = hit(&self.hits.outline, x, y) {
-                self.press_outline(target);
-            } else if self.outline_list().contains(x, y) {
-                self.focus = Focus::Outline;
-            }
-            self.request_redraw();
+            self.click_outline(x, y);
             return true;
         }
 
         if self.commit_shown() && y >= self.panel_rect().y {
-            if self.on_splitter_outside_commit_overflow(x, y) {
+            if self.on_sidebar_splitter(x, y) {
                 return false;
             }
             if let Some(focus) = self.field_at(x, y) {
@@ -351,15 +410,12 @@ impl App {
             return true;
         }
 
-        if !self.panel_shown() || (y < self.panel_rect().y) {
+        if self.panels.sidebar.view != SidebarView::Search || y < self.panel_rect().y {
             return false;
         }
 
         // 分隔条在侧栏右边缘，由后面的分支处理；写全名的结果行覆盖在分隔条之上。
-        if self.panels.sidebar.visible
-            && self.layout.splitter.contains(x, y)
-            && !self.over_result_overflow_row(y)
-        {
+        if self.on_sidebar_splitter(x, y) {
             return false;
         }
 
@@ -398,15 +454,29 @@ impl App {
             .as_ref()
             .map(|f| (Focus::Prompt, true, f));
         let rename = self.terminal.rename.as_ref().map(|(id, field)| {
-            let shown = self.hits.terminal.iter().any(|(rect, hit)| {
-                matches!(hit, crate::app::terminal::HeaderHit::Tab(index)
-                    if rect.contains(x, y)
-                        && self.terminal.tabs.get(*index).is_some_and(|tab| tab.id == *id))
-            });
+            let shown = if let Some(document) = self.terminal.editor_document() {
+                self.editor.active().is_some_and(|doc| doc.id == document)
+                    && self.terminal.tab().is_some_and(|tab| tab.id == *id)
+                    && self.hits.tabs.iter().any(|hit| {
+                        self.editor
+                            .documents
+                            .get(hit.index)
+                            .is_some_and(|doc| doc.id == document)
+                            && hit.tab.contains(x, y)
+                    })
+            } else {
+                self.hits.terminal.iter().any(|(rect, hit)| {
+                    matches!(hit, crate::app::terminal::HeaderHit::Tab(index)
+                        if rect.contains(x, y)
+                            && self.terminal.tabs.get(*index).is_some_and(|tab| tab.id == *id))
+                })
+            };
             (Focus::TerminalRename, shown, field)
         });
         let terminal_find =
             (self.terminal.find.as_ref()).map(|f| (Focus::TerminalFind, true, &f.field));
+        let tree_filter = (self.panels.tree.filter.as_ref())
+            .map(|f| (Focus::TreeFilter, self.layout.tree_filter.w > 0.0, f));
         let shown = self.panel_shown();
         let g = &self.panels.global;
         let panel = [
@@ -426,6 +496,7 @@ impl App {
             .chain(prompt)
             .chain(rename)
             .chain(terminal_find)
+            .chain(tree_filter)
             .chain(panel)
             .find(|(_, shown, f)| *shown && f.view.area.contains(x, y))
             .map(|(focus, ..)| focus)
@@ -522,10 +593,9 @@ impl App {
         self.focus = Focus::Editor;
         self.ime.preedit.clear();
 
-        // 差异、图片、表格这类不显示文本的标签：点击只拿焦点，表格底部的工作表标签例外，
-        // 点它会换工作表。
-        // 文档中的文本看不见，在它上面放光标、转到定义都没有意义，放了光标还会把视图滚到看不见
-        // 的光标那里。
+        // 差异、图片、表格这类不显示文本的标签：点击只拿焦点，表格底部的工作表标签例外，点它会换工
+        // 作表。文档中的文本看不见，在它上面放光标、转到定义都没有意义，放了光标还会把视图滚到看不
+        // 见的光标那里。
         if !self.active_shows_text() {
             self.click_table(x, y);
             return;
@@ -537,35 +607,52 @@ impl App {
 
         let count = self.click_count(x, y);
 
-        // `⌘` 单击转到定义，其他平台上为 `Ctrl` 单击。
+        // `⌘` 单击打开链接或转到定义，其他平台上为 `Ctrl` 单击。
         let jump = if cfg!(target_os = "macos") {
             self.pointer.modifiers.super_key()
         } else {
             self.pointer.modifiers.control_key()
         };
+        // 内联提示：`⌘` 单击转到提示所指的位置，双击把提示写进代码。
+        if !l.gutter.contains(x, y) && self.click_lsp_inlay((x, y), jump, count) {
+            return;
+        }
         if jump && count == 1 && !l.gutter.contains(x, y) {
             self.select(pos, pos);
-            self.go_to_definition();
+            // 链接先于名字：不在链接上时转到定义。
+            if !self.open_link_at_caret() {
+                self.go_to_definition();
+            }
             return;
         }
 
-        // `⇧⌥` 按下拖动框出一列；`⌥` 单击添加或移除一个光标，按住拖动则添加一个选区。
+        // `⇧⌥` 单击框出列或添加选区，按下拖动框出一列；`⌥` 单击添加或移除一个光标，按住拖动则添加一个选区。
         let (shift, alt) = (
             self.pointer.modifiers.shift_key(),
             self.pointer.modifiers.alt_key(),
         );
         if alt && !l.gutter.contains(x, y) {
             if shift {
-                self.start_column_drag(x, y);
+                self.start_column_select(x, y);
             } else if count == 1 {
                 let before = self.editor.active().map(|d| d.selections().0.len());
                 self.toggle_cursor(pos);
                 // 点在已有的光标上是移除，不继续拖动。
                 let added = self.editor.active().map(|d| d.selections().0.len()) > before;
                 if added {
-                    self.pointer.drag = Drag::AddSelect { origin: pos };
+                    self.start_text_drag(Drag::AddSelect { origin: pos });
                 }
             }
+            return;
+        }
+
+        // 在选中的文字上按下：可能要拖动这段文字，选区保留到开始拖动或松开时再定。
+        if count == 1 && !shift && !l.gutter.contains(x, y) && self.press_on_selection(x, y) {
+            self.start_text_drag(Drag::MoveText {
+                press: (x, y),
+                at: pos,
+                moving: false,
+            });
             return;
         }
 
@@ -583,24 +670,24 @@ impl App {
             2 => {
                 let (a, b) = movement::word_at(doc.text(), pos);
                 doc.selection = Selection::new(a, b);
-                self.pointer.drag = Drag::Select {
+                self.start_text_drag(Drag::Select {
                     by_word: true,
                     origin: (a, b),
-                };
+                });
             }
             3 => {
                 let (line, _) = doc.text().pos_to_line_col(pos);
                 let span = doc.text().line_span(line);
                 doc.selection = Selection::new(span.start, span.end);
-                self.pointer.drag = Drag::SelectLine { line };
+                self.start_text_drag(Drag::SelectLine { line });
             }
             _ => {
                 let anchor = if shift { doc.selection.anchor } else { pos };
                 doc.selection = Selection::new(anchor, pos);
-                self.pointer.drag = Drag::Select {
+                self.start_text_drag(Drag::Select {
                     by_word: false,
                     origin: (anchor, anchor),
-                };
+                });
             }
         }
     }
@@ -614,8 +701,31 @@ impl App {
             if let Some(doc) = self.editor.active_mut() {
                 doc.record_cursors();
             }
-            self.pointer.drag = Drag::Columns { anchor };
+            self.start_text_drag(Drag::Columns { anchor });
             self.drag_columns(x, y, anchor);
         }
+    }
+
+    /// 在窗口坐标 (`x`, `y`)（逻辑像素）处进行 `⇧⌥` 列选择：单击时从主光标（或上次列选择）框出列，
+    /// 拖动时从按下处框出一列。
+    pub(super) fn start_column_select(&mut self, x: f32, y: f32) {
+        self.focus = Focus::Editor;
+        self.ime.preedit.clear();
+        let text_x = x.max(self.layout.text.x);
+        let Some(press) = self.line_cell_at(text_x, y) else {
+            return;
+        };
+        let tab_width = self.editor.active_tab_width();
+        let Some(doc) = self.editor.active_mut() else {
+            return;
+        };
+        let anchor = doc.column_anchor(tab_width);
+        doc.record_cursors();
+        doc.select_columns(anchor, press, tab_width);
+        self.cursors_changed();
+        self.start_text_drag(Drag::ColumnClick {
+            origin: (x, y),
+            anchor: press,
+        });
     }
 }

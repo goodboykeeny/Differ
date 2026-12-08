@@ -3,25 +3,25 @@
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 
+use cpui_render::{Color, Snapshot};
 use winc_editor::{EntryKind, keypath, list_dir};
 use winc_i18n::t;
-use winc_render::{Color, Image};
 
 use crate::icons;
 
 use super::*;
 
-/// 目录菜单最多列出的项数（项，经验值）。
+/// 目录菜单最多列出的项数（项，取自调参）。
 ///
 /// 目录内的项过多（例如 `node_modules`）时，菜单难以浏览，构建开销也随之增大；超出的部分
 /// 以一条说明文字代替。
 const FOLDER_MENU_MAX: usize = 300;
 
-/// 菜单项文字起点到菜单项左边缘的距离（逻辑像素，经验值）。
+/// 菜单项文字起点到菜单项左边缘的距离（逻辑像素，取自调参）。
 ///
 /// 菜单项左侧是打勾标记所在的列。弹出菜单时，位置向左偏移此距离，使打勾项的文字大致对准
 /// 被点击的路径段。
-pub(super) const MENU_TITLE_INSET: f32 = 21.0;
+pub(in crate::app) const MENU_TITLE_INSET: f32 = 21.0;
 
 /// 目录菜单里图标的大小（逻辑像素）。
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -38,8 +38,8 @@ struct FolderIcons {
     dark: bool,
     /// 目录图标的颜色。
     folder_color: Color,
-    folder: Image,
-    files: Vec<(icons::FileGlyph, Image)>,
+    folder: Snapshot,
+    files: Vec<(icons::FileGlyph, Snapshot)>,
 }
 
 thread_local! {
@@ -49,7 +49,7 @@ thread_local! {
 
 /// 把白色画的 `image`（预乘的 ARGB）染成 `color`。
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn tint(image: &Image, color: Color) -> Image {
+fn tint(image: &Snapshot, color: Color) -> Snapshot {
     let channel = |c: f32, a: u32| ((c.clamp(0.0, 1.0) * a as f32).round() as u32).min(a);
     let pixels = image
         .pixels
@@ -59,7 +59,7 @@ fn tint(image: &Image, color: Color) -> Image {
             (a << 24) | channel(color.r, a) << 16 | channel(color.g, a) << 8 | channel(color.b, a)
         })
         .collect();
-    Image {
+    Snapshot {
         pixels,
         width: image.width,
         height: image.height,
@@ -68,7 +68,7 @@ fn tint(image: &Image, color: Color) -> Image {
 
 /// 目录菜单里 `name` 这一项的图标；菜单没有画好图标时为 `None`。
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn folder_icon(name: &str, is_dir: bool) -> Option<Image> {
+fn folder_icon(name: &str, is_dir: bool) -> Option<Snapshot> {
     FOLDER_ICONS.with_borrow(|icons| {
         let icons = icons.as_ref()?;
         if is_dir {
@@ -112,6 +112,9 @@ pub enum FolderEntry {
     /// 灰色的说明文字：空目录、读取失败，或项数过多未全部列出。
     Note(String),
 }
+
+/// 后台为目录菜单读好的目录及其菜单项，等界面线程取走。
+pub(in crate::app) type Listed = std::sync::Arc<std::sync::Mutex<Vec<(PathBuf, Vec<FolderEntry>)>>>;
 
 /// 返回目录 `dir` 在目录菜单中的菜单项。
 ///
@@ -168,9 +171,58 @@ fn crumb_folder<'a>(crumb: &'a Path, current: &Path) -> Option<&'a Path> {
     }
 }
 
-/// 把 [`folder_entries`] 的结果转换为 macOS 目录菜单的菜单项，`None` 表示分隔线。
+/// 等目录读好后要弹出的系统目录菜单：点的是路径的第几段、它的目录、当前文件和弹出的位置。
+#[cfg(target_os = "macos")]
+pub(in crate::app) struct PendingMenu {
+    index: usize,
+    dir: PathBuf,
+    current: PathBuf,
+    at: (f64, f64),
+}
+
+/// 系统目录菜单显示期间后台预先读好的目录及其菜单项，展开子菜单时取用；菜单关闭后清空。
+#[cfg(target_os = "macos")]
+static PREFETCHED: std::sync::Mutex<Vec<(PathBuf, Vec<FolderEntry>)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// 第几次弹出系统目录菜单：菜单关闭后加 1，上一次菜单留下的预读随之停止。
+#[cfg(target_os = "macos")]
+static MENU_SESSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 在后台预先读出 `entries` 里各个子目录的菜单项：系统菜单展开子菜单时在主线程上要内容，
+/// 无法等后台。
+#[cfg(target_os = "macos")]
+fn prefetch(entries: &[FolderEntry], current: &Path) {
+    use std::sync::atomic::Ordering::Relaxed;
+
+    let dirs: Vec<PathBuf> = (entries.iter())
+        .filter_map(|entry| match entry {
+            FolderEntry::Item { path, kind, .. } if *kind == EntryKind::Dir => Some(path.clone()),
+            _ => None,
+        })
+        .collect();
+    if dirs.is_empty() {
+        return;
+    }
+    let (session, current) = (MENU_SESSION.load(Relaxed), current.to_path_buf());
+    winc_editor::background::spawn_blocking(move || {
+        for dir in dirs {
+            let entries = folder_entries(&dir, &current);
+            let mut read = PREFETCHED
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if MENU_SESSION.load(Relaxed) != session {
+                return;
+            }
+            read.push((dir, entries));
+        }
+    });
+}
+
+/// 返回 macOS 目录菜单中目录 `dir` 的菜单项，`None` 表示分隔线。
 ///
-/// 弹出菜单和展开子菜单时都会调用。
+/// 弹出菜单和展开子菜单时在主线程上调用：内容取自后台预先读好的（[`prefetch`]），还没读到时
+/// 才当场读；同时预读它的各个子目录。
 #[cfg(target_os = "macos")]
 pub(in crate::app) fn macos_folder_items(
     dir: &Path,
@@ -178,7 +230,16 @@ pub(in crate::app) fn macos_folder_items(
 ) -> Vec<Option<crate::macos::FolderItem>> {
     use crate::macos::FolderItem;
 
-    folder_entries(dir, current)
+    let read = {
+        let mut read = PREFETCHED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let at = read.iter().position(|(path, _)| path == dir);
+        at.map(|at| read.swap_remove(at).1)
+    };
+    let entries = read.unwrap_or_else(|| folder_entries(dir, current));
+    prefetch(&entries, current);
+    entries
         .into_iter()
         .map(|entry| match entry {
             FolderEntry::Item {
@@ -206,6 +267,15 @@ pub(in crate::app) fn macos_folder_items(
 }
 
 impl App {
+    /// 返回状态栏路径所对应的文件。差异标签优先使用右侧文件，其次使用左侧文件。
+    fn crumb_path(&self) -> Option<&Path> {
+        let doc = self.editor.active()?;
+        doc.path.as_deref().or_else(|| {
+            let diff = doc.diff.as_deref()?;
+            diff.new.path.as_deref().or(diff.old.path.as_deref())
+        })
+    }
+
     /// 返回当前文件在状态栏上显示的路径段；没有活动文档时返回空列表。
     ///
     /// 文件在已打开的目录内时，从目录名开始逐级列出；不在目录内时为单独一段（主目录显示为 `~`）；
@@ -215,12 +285,7 @@ impl App {
             return Vec::new();
         };
 
-        // 差异标签没有自己的文件，按它比较的文件显示路径。
-        let compared = doc
-            .diff
-            .as_deref()
-            .and_then(|v| v.new.path.clone().or_else(|| v.old.path.clone()));
-        match (&doc.path.clone().or(compared), &self.editor.workspace) {
+        match (self.crumb_path(), &self.editor.workspace) {
             (Some(path), Some(ws)) if path.starts_with(&ws.root) => {
                 let mut at = ws.root.clone();
                 let mut crumbs = vec![Crumb {
@@ -238,7 +303,7 @@ impl App {
             }
             (Some(path), _) => vec![Crumb {
                 name: winc_editor::display_path(path, None),
-                path: Some(path.clone()),
+                path: Some(path.to_path_buf()),
             }],
             (None, _) => vec![Crumb {
                 name: doc.name().into_owned(),
@@ -326,11 +391,12 @@ impl App {
 
     /// 处理对路径第 `index` 段（从 0 起）的点击：弹出该段的目录菜单。
     ///
-    /// 当前文件及其上层目录项打勾，打勾项对准被点击的段；子目录展开时才读内容。在菜单中选中
-    /// 文件时打开它：系统菜单经事件循环回到 [`UserEvent::FolderItem`]，没有系统菜单时（macOS
-    /// 以外的平台，以及没有窗口的测试中）在窗口中画出同样的菜单（`PopupRow::Entry`）。
+    /// 当前文件及其上层目录项打勾；子目录展开时才读内容。系统菜单的打勾项对准被点击的段，窗口中
+    /// 画出的菜单附在状态栏上方。在菜单中选中文件时打开它：系统菜单经事件循环回到
+    /// [`UserEvent::FolderItem`]，没有系统菜单时（macOS 以外的平台、远端的目录，以及没有窗口的
+    /// 测试中）在窗口中画出同样的菜单（`PopupRow::Entry`）。
     pub(in crate::app) fn open_crumb_menu(&mut self, index: usize) {
-        let Some(current) = self.editor.active().and_then(|d| d.path.clone()) else {
+        let Some(current) = self.crumb_path().map(Path::to_path_buf) else {
             return;
         };
         let Some(path) = self.crumbs().into_iter().nth(index).and_then(|c| c.path) else {
@@ -343,42 +409,96 @@ impl App {
             return;
         };
 
-        if !cfg!(target_os = "macos") || self.window.handle.is_none() {
-            // 打勾那一行的文字对准被点击的段：文字前面是打勾和图标两列。
-            let at = (rect.x - POPUP_TEXT_X, rect.y + rect.h / 2.0);
-            let mut popup = PopupMenu::new(folder_rows(dir, &current), at, (true, false));
+        // 远端的目录在后台读取，系统菜单打开期间无法换上内容：在窗口中画出菜单。
+        let own = winc_backend::is_remote(dir) || self.window.handle.is_none();
+        if !cfg!(target_os = "macos") || own {
+            let mut popup = PopupMenu::new(Vec::new(), (rect.x, rect.y), false);
+            popup.levels[0] = folder_level(dir);
             popup.current = Some(current);
             self.overlays.context_menu = Some(ContextMenu {
                 target: crate::app::input::context_menu::MenuTarget::Folder,
                 entries: Vec::new(),
                 branches: Vec::new(),
                 stashes: Vec::new(),
+                recent: Vec::new(),
                 popup: Some(popup),
             });
             self.overlays.menu_button = Some(MenuButton::Crumb(index));
+            // 菜单附在状态栏上方，不遮挡状态栏；文字与被点击的段左对齐。
+            let bar = self.layout.status;
+            self.align_popup(rect.x, Some((bar.y, bar.bottom())));
+            self.load_folder_levels();
             self.set_hover(Hover::None);
+            self.update_cursor_icon();
             self.request_redraw();
             return;
         }
 
-        // 菜单弹出期间系统在跟踪菜单事件，窗口不会重绘，因此先同步绘制一次，
-        // 把这一段显示为按下状态。
-        self.overlays.menu_button = Some(MenuButton::Crumb(index));
-        self.paint_now();
-
+        // 系统菜单弹出后在主线程上跟踪事件，等不了后台：先在后台读好这一级，读好后再弹出
+        // （[`App::show_crumb_menu`]），期间这一段显示为按下状态。
         #[cfg(target_os = "macos")]
-        if let Some(window) = self.window.handle.clone() {
-            let icons = self.folder_icons();
-            FOLDER_ICONS.set(icons);
+        {
+            self.overlays.menu_button = Some(MenuButton::Crumb(index));
             let at = (f64::from(rect.x - MENU_TITLE_INSET), f64::from(rect.y));
-            crate::macos::popup_folder_menu(&window, dir, &current, at);
-            FOLDER_ICONS.set(None);
+            let (dir, listed) = (dir.to_path_buf(), Arc::clone(&self.status.folders));
+            self.status.crumb = Some(PendingMenu {
+                index,
+                dir: dir.clone(),
+                current: current.clone(),
+                at,
+            });
+            self.spawn_blocking_then(UserEvent::FolderListed, move || {
+                let entries = folder_entries(&dir, &current);
+                let mut listed = listed
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                listed.push((dir, entries));
+            });
+            self.request_redraw();
         }
         #[cfg(not(target_os = "macos"))]
         let _ = (dir, rect);
+    }
 
+    /// 后台读好了目录 `listed`：其中有等着弹出的系统目录菜单的那一级时弹出它，菜单关闭后才
+    /// 返回；返回其余的目录。期间换了当前文件时不弹出。
+    #[cfg(target_os = "macos")]
+    pub(in crate::app) fn show_crumb_menu(
+        &mut self,
+        mut listed: Vec<(PathBuf, Vec<FolderEntry>)>,
+    ) -> Vec<(PathBuf, Vec<FolderEntry>)> {
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let wanted = |pending: &PendingMenu| listed.iter().position(|(dir, _)| *dir == pending.dir);
+        let Some(at) = self.status.crumb.as_ref().and_then(wanted) else {
+            return listed;
+        };
+        let (top, Some(pending)) = (listed.swap_remove(at), self.status.crumb.take()) else {
+            return listed;
+        };
+        let current = self.crumb_path();
+        let window = self.window.handle.clone();
+        if let Some(window) = window.filter(|_| current == Some(pending.current.as_path())) {
+            // 菜单弹出期间窗口不会重绘，因此先同步绘制一次，把这一段显示为按下状态。
+            self.overlays.menu_button = Some(MenuButton::Crumb(pending.index));
+            self.paint_now();
+            let icons = self.folder_icons();
+            FOLDER_ICONS.set(icons);
+            (PREFETCHED
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner))
+            .push(top);
+            crate::macos::popup_folder_menu(&window, &pending.dir, &pending.current, pending.at);
+            FOLDER_ICONS.set(None);
+            MENU_SESSION.fetch_add(1, Relaxed);
+            (PREFETCHED
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner))
+            .clear();
+        }
         self.overlays.menu_button = None;
         self.request_redraw();
+        listed
     }
 }
 

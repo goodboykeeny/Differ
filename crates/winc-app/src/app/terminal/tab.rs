@@ -8,10 +8,13 @@
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-use winc_pty::protocol::{Attrs, Block, Cursor, Frame, Line, Modes, Size};
+use winc_i18n::t;
+use winc_pty::protocol::{
+    Attrs, Block, Cursor, Frame, Line, Modes, ProgramStatus, Size, StatusState,
+};
 use winc_pty::width::cells;
 
-/// 看回滚时在可见范围上下各多缓存几屏的历史行（屏，经验值）：向上滚动时先有一段已缓存的
+/// 看回滚时在可见范围上下各多缓存几屏的历史行（屏）：向上滚动时先有一段已缓存的
 /// 行，不必每行都等辅助进程回答。
 const CACHE_SCREENS: usize = 2;
 
@@ -170,8 +173,12 @@ pub(crate) struct TermTab {
     pub ended: Option<TabEnd>,
     /// 从菜单选的 shell 的启动命令；`None` 是默认 shell。
     pub shell: Option<String>,
+    /// 保存最近输出的文件名（见 `App::terminal_outputs_dir`）；不保存时为 `None`。
+    pub output: Option<String>,
+    /// 启动此终端时连接的 SSH 主机；本机、WSL 和任务终端为 `None`。
+    pub(crate) remote_target: Option<winc_backend::Target>,
     /// 标签运行的配置；普通的 shell 标签为 `None`。
-    pub run: Option<winc_config::RunConfig>,
+    pub run: Option<crate::app::terminal::run::RunEntry>,
     /// 程序退出后重新运行配置。
     pub rerun: bool,
     /// 程序是用户停止的，不是自己退出的。
@@ -208,6 +215,10 @@ pub(crate) struct TermTab {
     pub folded: Vec<u32>,
     /// 不在看这个标签时有命令结束了，标签上亮一个点：最后结束的那条失败了没有。
     pub unseen: Option<bool>,
+    /// 程序报告的状态（OSC 7501），见 [`TermTab::mark`]。
+    pub status: Option<ProgramStatus>,
+    /// 程序报告完成或出错以后用户已经看过这个标签：不再为它亮点。
+    pub status_seen: bool,
     /// 面板上放得下几行（0 表示和屏幕一样）。
     ///
     /// 新的尺寸告诉了辅助进程、重排好的屏幕还没回来时，
@@ -219,6 +230,9 @@ pub(crate) struct TermTab {
     /// 同时只发一个，拖着改大小时
     /// 不会积压一串重排。
     pub resizing: Option<Instant>,
+    /// 按面板算出的最新尺寸和它最近一次变化的时刻，发出后仍保留：据此判断大小是否还在变化
+    /// （见 `App::sync_terminal`）。
+    pub settling: Option<(Size, Instant)>,
     /// 正拖着分隔条：网格上面一屏的历史行也先取来，拖高时露出来的行已经在了，不会先出现空白。
     pub ahead: bool,
     /// 吸顶的命令那一行最近一次取到的内容（块的编号，行）。
@@ -241,7 +255,11 @@ pub(crate) struct TermTab {
     pub settle: Option<Instant>,
     /// 这个标签拆分出的其余终端；没有拆分时为 `None`。
     pub split: Option<Box<TermSplit>>,
-    /// 不在前台时收着的回滚缓冲滚动条状态（拆分时每个终端一份）。
+    /// 在拆分的标签中所占的份额：各终端按份额分宽度（上下排时分高度），默认为 1。
+    ///
+    /// 记在终端自己身上，换前台终端（`take_group`、`put_group`）时随之移动。
+    pub share: f32,
+    /// 不在前台时保存的回滚缓冲滚动条状态（拆分时每个终端一份）。
     pub scrollbars: crate::app::Scrollbars,
 }
 
@@ -253,10 +271,23 @@ pub(crate) struct TermSplit {
     pub at: usize,
 }
 
-/// 光标换到空行行首以后最多藏多久（250 ms，经验值；见 [`TermTab::settle`]）。
+/// 光标换到空行行首以后最多藏多久（250 ms，取自调参；见 [`TermTab::settle`]）。
 ///
 /// 慢的提示符（要查 `git` 状态的）超过它就先在行首画出来。
 pub const SETTLE: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// 标签上状态点的种类，按要紧的程度从高到低。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TabMark {
+    /// 程序在等用户处理（批准、回答、登录）。
+    Blocked,
+    /// 命令失败、程序出错或终端断开。
+    Failed,
+    /// 命令或程序完成了，用户还没看。
+    Finished,
+    /// 有程序在运行。
+    Busy,
+}
 
 impl TermTab {
     /// 标签里的各个终端：前台的在前，其后是拆分出的其余终端。
@@ -270,6 +301,11 @@ impl TermTab {
         let mut all: Vec<&TermTab> = self.split.iter().flat_map(|s| &s.others).collect();
         all.insert(self.pane_at().min(all.len()), self);
         all
+    }
+
+    /// 标签里各终端的份额（见 [`TermTab::share`]），按排列顺序。
+    pub(crate) fn pane_shares(&self) -> Vec<f32> {
+        self.split_order().iter().map(|t| t.share).collect()
     }
 
     /// 标签拆分成的终端个数。
@@ -298,6 +334,8 @@ impl TermTab {
             process: String::new(),
             ended: None,
             shell: None,
+            output: None,
+            remote_target: None,
             run: None,
             rerun: false,
             stopped: false,
@@ -317,8 +355,11 @@ impl TermTab {
             early_blocks: None,
             folded: Vec::new(),
             unseen: None,
+            status: None,
+            status_seen: false,
             shown: 0,
             resizing: None,
+            settling: None,
             ahead: false,
             kept: None,
             jump: None,
@@ -326,16 +367,21 @@ impl TermTab {
             cwd: Vec::new(),
             settle: None,
             split: None,
+            share: 1.0,
             scrollbars: Default::default(),
         }
     }
 
     /// 应用一帧。
     ///
-    /// 往上翻着的时候新输出进了回滚缓冲，翻的行数跟着加，看着的内容不动；宽度变化引起重排时
-    /// 按比例保留位置。
+    /// 向上翻阅时保留视口位置。高度变化时按当前首行定位，宽度变化重排行号时按比例换算。
     pub fn apply(&mut self, frame: Frame) {
         let rows = usize::from(frame.rows);
+        let same_screen = frame.modes.has(Modes::ALT_SCREEN) == self.modes.has(Modes::ALT_SCREEN);
+        let scrolled = self.scroll > 0 || self.scroll_frac > 0.0;
+        let height_changing = self.rows.len() != rows || self.grid_rows() != self.rows.len();
+        let anchor =
+            (scrolled && same_screen && !frame.full && height_changing).then(|| self.top());
         if frame.full || self.rows.len() != rows {
             self.rows = vec![Line::default(); rows];
         }
@@ -347,21 +393,19 @@ impl TermTab {
             // 行数，看着的内容大致不动；回滚缓冲被清空时回到底部。
             let old = self.history.1.saturating_sub(self.history.0).max(1);
             let new = frame.history.1.saturating_sub(frame.history.0);
-            let same_screen =
-                frame.modes.has(Modes::ALT_SCREEN) == self.modes.has(Modes::ALT_SCREEN);
             self.scroll = if same_screen {
                 (self.scroll as u128 * u128::from(new) / u128::from(old)) as usize
             } else {
                 0
             };
             self.scroll_frac = 0.0;
-        } else if frame.modes.has(Modes::ALT_SCREEN) != self.modes.has(Modes::ALT_SCREEN) {
+        } else if !same_screen {
             // 换了一屏：往上翻的位置、选区都是另一屏的，回到底部。
             self.selection = None;
             self.scroll = 0;
             self.scroll_frac = 0.0;
             self.scroll_rest = 0.0;
-        } else if self.scroll > 0 || self.scroll_frac > 0.0 {
+        } else if scrolled && anchor.is_none() {
             let grown = frame.history.1.saturating_sub(self.history.1);
             self.scroll += grown as usize;
         }
@@ -389,6 +433,11 @@ impl TermTab {
         self.keyboard = frame.keyboard;
         self.history = frame.history;
         self.cleared = frame.cleared;
+        if let Some(line) = anchor {
+            self.scroll = self
+                .max_scroll()
+                .saturating_sub(self.display_of(line) as usize);
+        }
         self.clamp_scroll();
         self.prune();
         if !frame.full {
@@ -444,6 +493,80 @@ impl TermTab {
         (!uri.is_empty()).then_some(uri)
     }
 
+    /// 标签上的状态点：程序在等用户处理、出错或失败、完成了还没看、正在运行；都没有时为
+    /// `None`。
+    pub fn mark(&self) -> Option<TabMark> {
+        let status = self.status.as_ref().map(|s| s.state);
+        let unread = !self.status_seen;
+        match (status, self.unseen) {
+            (Some(StatusState::Blocked), _) => Some(TabMark::Blocked),
+            (Some(StatusState::Error), _) if unread => Some(TabMark::Failed),
+            (_, Some(true)) => Some(TabMark::Failed),
+            (Some(StatusState::Done), _) if unread => Some(TabMark::Finished),
+            (_, Some(false)) => Some(TabMark::Finished),
+            (Some(StatusState::Working), _) => Some(TabMark::Busy),
+            _ => self.busy().map(|_| TabMark::Busy),
+        }
+    }
+
+    /// 程序报告的状态写成一句话：程序名（没有时是标签名）和说明；说明依次取 `msg`、`title`，
+    /// 都没有时按等用户处理的原因或出错写，报告了进度时后面加上百分比。没有说明也没有进度时
+    /// 为 `None`。
+    pub fn status_text(&self) -> Option<String> {
+        use winc_pty::protocol::StatusKind;
+        let status = self.status.as_ref()?;
+        let detail = (status.msg.as_deref()).or(status.title.as_deref()).or(
+            match (status.state, status.kind) {
+                (StatusState::Blocked, Some(StatusKind::Permission)) => {
+                    Some(t!("terminal-status-permission"))
+                }
+                (StatusState::Blocked, Some(StatusKind::Question)) => {
+                    Some(t!("terminal-status-question"))
+                }
+                (StatusState::Blocked, Some(StatusKind::Auth)) => Some(t!("terminal-status-auth")),
+                (StatusState::Blocked, None) => Some(t!("terminal-status-blocked")),
+                (StatusState::Error, _) => Some(t!("terminal-status-error")),
+                _ => None,
+            },
+        );
+        let progress = status.progress.map(|p| format!("{p}%"));
+        let detail = match (detail, progress) {
+            (Some(detail), Some(progress)) => format!("{detail} · {progress}"),
+            (detail, progress) => detail.map(str::to_owned).or(progress)?,
+        };
+        let app = status.app.as_deref().unwrap_or(self.label());
+        Some(t!(
+            "terminal-notification",
+            title = app,
+            body = detail.as_str()
+        ))
+    }
+
+    /// 标签上的状态点：拆分时取各个终端里最要紧的一个（见 [`Self::mark`]）。
+    pub fn group_mark(&self) -> Option<TabMark> {
+        let others = self.split.iter().flat_map(|s| &s.others);
+        std::iter::once(self)
+            .chain(others)
+            .filter_map(Self::mark)
+            .min()
+    }
+
+    /// 标签的悬停提示：拆分时取各个终端里最要紧的程序状态（见 [`Self::status_text`]）。
+    pub fn group_status_text(&self) -> Option<String> {
+        let others = self.split.iter().flat_map(|s| &s.others);
+        std::iter::once(self)
+            .chain(others)
+            .filter(|tab| tab.status_text().is_some())
+            .min_by_key(|tab| tab.mark())
+            .and_then(Self::status_text)
+    }
+
+    /// 用户看到了这个标签：命令结束的点、程序报告的完成和出错都不再亮。
+    pub fn mark_seen(&mut self) {
+        self.unseen = None;
+        self.status_seen = true;
+    }
+
     /// 里面有程序在运行时返回它的名字（关标签前要确认）：shell 报了正在运行的命令，或者前台进程
     /// 不是 shell 本身。
     pub fn busy(&self) -> Option<&str> {
@@ -455,7 +578,7 @@ impl TermTab {
             return None;
         }
         if let Some(run) = &self.run {
-            return Some(&run.name);
+            return Some(&run.config.name);
         }
         if let Some(block) = self.blocks.last().filter(|b| b.running()) {
             let text = block.text.trim();
@@ -484,6 +607,18 @@ impl TermTab {
             self.rows.len()
         } else {
             self.shown
+        }
+    }
+
+    /// 更新网格尺寸。向上翻阅时保留当前首行，跟随输出时按新的可用行数从末尾排列。
+    pub fn set_view_size(&mut self, rows: usize, slack: f32) {
+        let anchor = (self.grid_rows() != rows && (self.scroll > 0 || self.scroll_frac > 0.0))
+            .then(|| self.view_top());
+        self.shown = rows;
+        self.slack = slack;
+        if let Some(top) = anchor {
+            self.scroll = self.max_scroll().saturating_sub(top as usize);
+            self.clamp_scroll();
         }
     }
 
@@ -582,7 +717,7 @@ impl TermTab {
         self.keep_sticky(true);
     }
 
-    /// 要用到的历史行（只算回滚缓冲里的，屏幕上的本来就有）：网格上的，上下再各加 `screens`
+    /// 要用到的历史行（只算回滚缓冲里的，屏幕上的原本就有）：网格上的，上下再各加 `screens`
     /// 屏；吸顶的命令行。
     ///
     /// 按行号排好的几段（起，止）。
@@ -706,9 +841,8 @@ impl TermTab {
         layout
     }
 
-    /// 面板的行数和屏幕不一样时（新的尺寸还没换上，见 `shown`），按辅助进程重排的规则排：主屏
-    /// 下面没有内容的行去掉，从剩下的最后一行往上排，光标那一行不出网格，清屏前的行不拉回；
-    /// 备用屏顶着上面排。
+    /// 面板行数和屏幕不同时，按辅助进程重排的规则预排。主屏从最后一行内容向上排列，保留可见光标
+    /// 和内容中的光标所在行，清屏前的行不拉回。备用屏从上沿排列。
     ///
     /// 重排好的屏幕回来时每一行都在原来的地方。
     fn preview_end(&self, layout: &Layout) -> u64 {
@@ -720,11 +854,16 @@ impl TermTab {
         if self.modes.has(Modes::ALT_SCREEN) {
             return screen + grid;
         }
-        let cursor = usize::from(self.cursor.row);
-        let used = self
+        let last_content = self
             .rows
             .iter()
-            .rposition(|line| !line.text.is_empty() || line.wrapped)
+            .rposition(|line| !line.text.is_empty() || line.wrapped);
+        let cursor = usize::from(self.cursor.row);
+        // 隐藏的光标停在内容下方时，按最后一行内容定位视口。
+        let cursor = last_content
+            .filter(|_| !self.cursor.visible)
+            .map_or(cursor, |last| cursor.min(last));
+        let used = last_content
             .map_or(0, |i| i + 1)
             .max(cursor + 1)
             .min(self.rows.len());
@@ -807,7 +946,7 @@ impl TermTab {
     /// 折起或展开一个块的输出。
     ///
     /// 看最新输出时还看着最新的；翻上去时网格第一行不动。网格第一行在
-    /// 要折起的输出里时改为从这个块的第一行排：折起的那一行落在第一行会被吸顶的命令行盖住。
+    /// 要折起的输出里时改为从这个块的第一行排：折起的那一行落在第一行会被吸顶的命令行遮住。
     pub fn set_folded(&mut self, id: u32, folded: bool) {
         let anchor = (self.scroll > 0).then(|| {
             let top = self.top();
@@ -876,7 +1015,7 @@ impl TermTab {
 
     /// 要吸顶的块：上沿已经越过视口上沿的最后一条运行过的命令。
     ///
-    /// 下一条命令的提示符到达视口上沿后不再吸顶，此时提示符和命令行照常可见；命令行越过上沿后
+    /// 下一条命令的提示符到达视口上沿后不再吸顶，此时提示符和命令行仍然可见；命令行越过上沿后
     /// 吸顶换成它，位置连续。空回车不算下一条命令。
     pub fn sticky(&self) -> Option<usize> {
         self.sticky_at().map(|(block, _)| block)
@@ -938,10 +1077,20 @@ impl TermTab {
         let range = match s.unit {
             Unit::Char => (from, to),
             Unit::Word => {
-                let start = self.word_at(from).map_or(from, |(start, _)| start);
-                let end = self.word_at(to).map_or(
-                    Point {
-                        col: to.col + 1,
+                let start = self.word_at(from).map_or_else(
+                    || Point {
+                        col: self
+                            .char_span(from.line, from.col)
+                            .map_or(from.col, |(s, _)| s),
+                        ..from
+                    },
+                    |(start, _)| start,
+                );
+                let end = self.word_at(to).map_or_else(
+                    || Point {
+                        col: self
+                            .char_span(to.line, to.col)
+                            .map_or_else(|| to.col.saturating_add(1), |(_, e)| e),
                         ..to
                     },
                     |(_, end)| end,
@@ -972,6 +1121,31 @@ impl TermTab {
         let start = if line == from.line { from.col } else { 0 };
         let end = if line == to.line { to.col } else { usize::MAX };
         (start < end).then_some((start, end))
+    }
+
+    /// 鼠标所在位置 `at`（以格为单位，带小数）对应的整字边界。
+    ///
+    /// 落在字符的左半边取起点、右半边取终点：窄字符在半格处切换，宽字符在两格
+    /// 之间切换，不会停在宽字符中间；行还没取回来或超出内容末尾时按单格四舍五入。
+    pub(super) fn char_boundary(&self, line: u64, at: f32) -> usize {
+        if at <= 0.0 {
+            return 0;
+        }
+        match self.char_span(line, at.floor() as usize) {
+            Some((start, end)) if at < (start + end) as f32 * 0.5 => start,
+            Some((_, end)) => end,
+            None => at.round() as usize,
+        }
+    }
+
+    /// 第 `line` 行第 `col` 格所在字符的格范围（起点，终点），终点不含。
+    ///
+    /// 行还没取回来或 `col` 超出内容末尾时返回 `None`。
+    fn char_span(&self, line: u64, col: usize) -> Option<(usize, usize)> {
+        let row = self.line(line)?;
+        let cells = cell_chars(&row.text);
+        let &(start, width, _) = cells.iter().find(|&&(start, w, _)| col < start + w)?;
+        Some((start, start + width))
     }
 
     /// 选中的文字：软换行的行接起来不加换行，其余行去掉行尾空格、用换行分开。

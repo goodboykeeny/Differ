@@ -3,14 +3,20 @@
 use super::*;
 
 impl Cx<'_, '_> {
+    /// 返回当前顶层块内解析之后的改动；不在光标所在的顶层块中时为 [`Drift::NONE`]。
+    pub(super) fn drift(&self) -> Drift {
+        self.raw.as_ref().map_or(Drift::NONE, |raw| raw.drift)
+    }
+
     /// `block` 是否在光标所在的叶子块里（按块里第一处有原文对照的位置判断）。
     pub(super) fn raw_state(&mut self, block: &Block) -> RawState {
         let Some(raw) = &mut self.raw else {
             return RawState::Laid;
         };
         let start = match block {
+            // 空段落（块之间多出的空行）没有对照，取段落的起点。
             Block::Paragraph(inline) | Block::Heading(_, inline) => {
-                (!inline.map.is_empty()).then_some(inline.source)
+                (!inline.map.is_empty() || inline.text.is_empty()).then_some(inline.source)
             }
             Block::Code { map, .. } => map.source(0),
             Block::Rule(at) => *at,
@@ -21,7 +27,7 @@ impl Cx<'_, '_> {
                 .map(|cell| cell.source),
             _ => None,
         };
-        match start {
+        match start.map(|start| raw.drift.moved(start)) {
             Some(start) if raw.leaf.start <= start && start <= raw.parsed_end => {
                 if std::mem::replace(&mut raw.done, true) {
                     // HTML 块生成的其余各块排在代码框下方，作为该块的渲染结果。
@@ -30,7 +36,7 @@ impl Cx<'_, '_> {
                         _ => RawState::Skip,
                     };
                 }
-                // 表格照常排，只有光标所在的那一格显示原文。
+                // 表格仍然排版，只有光标所在的那一格显示原文。
                 if let Block::Table(_, rows, _) = block
                     && let Some(cell) = self.live_cell(rows)
                 {
@@ -51,6 +57,23 @@ impl Cx<'_, '_> {
             }
             _ => RawState::Laid,
         }
+    }
+
+    /// 列表项 `item` 的记号是否随正文显示为原文：光标在记号上时，光标所在的段落从记号所在行的
+    /// 行首显示原文（见 [`Raw::leaf`]），记号就在其中。
+    pub(super) fn shows_list_marker(&self, item: &ListItem) -> bool {
+        let Some(raw) = (self.raw.as_ref()).filter(|r| !r.done && r.kind == RawKind::Prose) else {
+            return false;
+        };
+        let Some(Block::Paragraph(body) | Block::Heading(_, body)) = item.blocks.first() else {
+            return false;
+        };
+        let body = raw.drift.moved(body.source);
+        body <= raw.parsed_end
+            && raw.block.get(raw.leaf.start..body).is_some_and(|prefix| {
+                !prefix.contains(['\n', '\r'])
+                    && winc_preview::markdown::enter::has_list_marker(prefix)
+            })
     }
 
     /// 返回光标所在的表格（`rows` 是解析出的各行）里光标所在的单元格。
@@ -180,7 +203,7 @@ impl Cx<'_, '_> {
         let text = block.get(leaf.clone()).unwrap_or_default();
         let size = self.base * 0.85;
         let line_h = (size * 1.45).round();
-        let m = self.frame.metrics(FontKind::Mono, size);
+        let m = self.frame.metrics(Font::mono(size));
         let row = Row {
             room: width.max(size),
             size,
@@ -189,13 +212,13 @@ impl Cx<'_, '_> {
             descent: m.descent,
         };
         let language = winc_syntax::find("markdown");
-        let mut state = winc_syntax::LineState::default();
+        let tokens = language.map_or_else(Vec::new, |l| winc_syntax::highlight_block(l, text));
         let (mut top, mut first_baseline) = (y, None);
         let mut start = leaf.start;
-        for line in text.split('\n') {
+        for (i, line) in text.split('\n').enumerate() {
             let source = u32::try_from(start).unwrap_or(0);
             start += line.len() + 1;
-            let piece = self.code_piece(line, source, "markdown", language, &mut state, row);
+            let piece = self.code_piece(line, source, super::code::line_tokens(&tokens, i), row);
             first_baseline.get_or_insert(top + piece.first_baseline.unwrap_or(0.0));
             self.paste(&piece, x, top, source, out);
             top += piece.height;
@@ -206,10 +229,11 @@ impl Cx<'_, '_> {
         }
     }
 
-    /// 排版光标所在的分隔线：原文（`---`）以次要色写在左侧，分隔线从原文之后画到右边缘。
+    /// 排版光标所在的分隔线：只显示原文（`---`），以次要色写出，不画分隔线；光标离开这一行后
+    /// 按排版画成整条分隔线。
     ///
     /// 高度与排版后的分隔线相同，原文的一行在分隔线上下的外边距中垂直居中：光标移入、移出
-    /// 分隔线时其下方的内容不移动，修改原文时仍可看出这是一条分隔线。
+    /// 分隔线时其下方的内容不移动。
     pub(super) fn raw_rule(&mut self, x: f32, y: f32, width: f32, out: &mut Out) -> Flow {
         let h = rule_height(self.base);
         let flow = Flow {
@@ -224,7 +248,7 @@ impl Cx<'_, '_> {
         let line = text.split('\n').next().unwrap_or_default();
         let line = line.trim_end_matches('\r');
         let size = self.base * 0.85;
-        let m = self.frame.metrics(FontKind::Mono, size);
+        let m = self.frame.metrics(Font::mono(size));
         let row = Row {
             room: width.max(size),
             size,
@@ -233,9 +257,9 @@ impl Cx<'_, '_> {
             descent: m.descent,
         };
         let language = winc_syntax::find("markdown");
-        let mut state = winc_syntax::LineState::default();
+        let tokens = language.map_or_else(Vec::new, |l| winc_syntax::highlight_block(l, line));
         let source = u32::try_from(leaf.start).unwrap_or(0);
-        let piece = self.code_piece(line, source, "markdown", language, &mut state, row);
+        let piece = self.code_piece(line, source, super::code::line_tokens(&tokens, 0), row);
         let first = out.items.len();
         self.paste(
             &piece,
@@ -244,20 +268,10 @@ impl Cx<'_, '_> {
             source,
             &mut out.items,
         );
-        let mut right = x;
         for item in &mut out.items[first..] {
-            right = right.max(item.span_x().1);
             if let Item::Text { color, .. } = item {
                 *color = self.colors.muted;
             }
-        }
-        let gap = (self.base * 0.6).round();
-        if right + gap < x + width {
-            out.items.push(Item::Fill {
-                rect: Rect::new(right + gap, y, x + width - right - gap, h),
-                color: self.colors.border,
-                radius: 0.0,
-            });
         }
         flow
     }
@@ -288,7 +302,7 @@ impl Cx<'_, '_> {
         let text = &text[..text.trim_end().len()];
         let pad = self.base;
         let size = self.base * 0.85;
-        let m = self.frame.metrics(FontKind::Mono, size);
+        let m = self.frame.metrics(Font::mono(size));
         let row = Row {
             room: (width - pad * 2.0).max(size),
             size,
@@ -298,7 +312,8 @@ impl Cx<'_, '_> {
         };
         let language = winc_syntax::find(lang);
         let markdown = winc_syntax::find("markdown");
-        let mut state = winc_syntax::LineState::default();
+        let body = if fenced { fenced_code(text) } else { text };
+        let tokens = language.map_or_else(Vec::new, |l| winc_syntax::highlight_block(l, body));
         let bg_at = out.len();
         let (mut top, mut first_baseline) = (y + pad, None);
         let mut start = leaf.start;
@@ -314,10 +329,16 @@ impl Cx<'_, '_> {
                 continue;
             }
             let piece = if fence {
-                let mut fence_state = winc_syntax::LineState::default();
-                self.code_piece(line, source, "markdown", markdown, &mut fence_state, row)
+                let tokens =
+                    markdown.map_or_else(Vec::new, |l| winc_syntax::highlight_block(l, line));
+                self.code_piece(line, source, super::code::line_tokens(&tokens, 0), row)
             } else {
-                self.code_piece(line, source, lang, language, &mut state, row)
+                self.code_piece(
+                    line,
+                    source,
+                    super::code::line_tokens(&tokens, i.saturating_sub(usize::from(fenced))),
+                    row,
+                )
             };
             first_baseline.get_or_insert(top + piece.first_baseline.unwrap_or(0.0));
             let at = out.len();
@@ -345,13 +366,11 @@ impl Cx<'_, '_> {
         );
         // 代码块在编辑时同样显示复制按钮，复制围栏之间的代码。
         if fenced && !matches!(lang, "mermaid" | "latex") {
-            let lines: Vec<&str> = text.split('\n').collect();
-            let close = usize::from(lines.len() > 1 && lines.last().is_some_and(|l| is_fence(l)));
-            let code = lines[1.min(lines.len())..lines.len() - close].join("\n");
             out.push(Item::Code {
                 rect,
-                text: code.into(),
+                text: fenced_code(text).into(),
                 diagram: false,
+                command: runs_in_terminal(lang),
             });
         }
         let mut blank_out = Out::default();

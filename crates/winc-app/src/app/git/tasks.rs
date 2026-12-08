@@ -6,7 +6,7 @@
 use winc_editor::git::{Change, CommitFile, Task, TaskRange, TaskRules};
 
 use super::*;
-use winc_render::Rect;
+use cpui_render::Rect;
 
 /// 任务视图里一行的高度（逻辑像素），与文件树相同。
 pub(crate) const TASK_ROW: f32 = crate::theme::TREE_ROW;
@@ -564,7 +564,9 @@ impl App {
                                 None => false,
                             };
                             self.tasks.blame = blame;
-                            let index = self.editor.show_diff_in(self.tasks.preview, &title, *view);
+                            let index =
+                                self.editor
+                                    .show_diff_in(self.tasks.preview, &title, *view, None);
                             let id = self.editor.documents[index].id;
                             self.tasks.preview = Some(id);
                             // 同一个标签换了内容（另一个文件，或刷新后的同一个文件）：上一次的

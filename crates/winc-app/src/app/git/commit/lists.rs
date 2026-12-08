@@ -4,6 +4,26 @@ use super::*;
 use crate::app::input::context_menu::MenuEntry;
 use winc_config::ChangeList;
 
+impl CommitGroup {
+    /// 自定义的更改列表最多这么多个。
+    pub const MAX_LISTS: usize = 16;
+    /// 组的个数。
+    pub const COUNT: usize = 4 + CommitGroup::MAX_LISTS;
+
+    /// 各组在列表中自上而下的顺序：自定义的更改列表排在「更改」之后。
+    pub fn all() -> impl Iterator<Item = CommitGroup> {
+        let lists = (0..CommitGroup::MAX_LISTS).map(|i| CommitGroup::List(i as u8));
+        [
+            CommitGroup::Conflicts,
+            CommitGroup::Staged,
+            CommitGroup::Changes,
+        ]
+        .into_iter()
+        .chain(lists)
+        .chain([CommitGroup::Untracked])
+    }
+}
+
 impl CommitState {
     /// 第 `at` 个自定义更改列表删掉了：后面各个列表的收起状态往前挪一位。
     fn forget_list(&mut self, at: usize) {
@@ -34,8 +54,12 @@ impl App {
     ///
     /// 状态文件由各个窗口共用，`change` 拿到的是文件里现在的列表，顺序可能已经和这个窗口里
     /// 显示的不同：列表按名称找，不按位置。
-    fn update_change_lists(&mut self, root: PathBuf, change: impl FnOnce(&mut Vec<ChangeList>)) {
-        self.update_state(|state| {
+    fn update_change_lists(
+        &mut self,
+        root: PathBuf,
+        change: impl FnOnce(&mut Vec<ChangeList>) + Clone + Send + 'static,
+    ) {
+        self.update_state(move |state| {
             let repos = &mut state.change_lists;
             let at = repos.iter().position(|(repo, _)| *repo == root);
             let at = at.unwrap_or_else(|| {
@@ -124,7 +148,7 @@ impl App {
         if paths.is_empty() {
             return;
         }
-        self.update_change_lists(root, |lists| {
+        self.update_change_lists(root, move |lists| {
             let at = match &name {
                 Some(name) => match lists.iter().position(|l| l.name == *name) {
                     Some(at) => Some(at),
@@ -164,7 +188,7 @@ impl App {
         if name.is_empty() {
             return;
         }
-        self.update_change_lists(repo, |lists| {
+        self.update_change_lists(repo, move |lists| {
             let at = lists.iter().position(|l| l.name == name);
             if at.is_none() && lists.len() >= CommitGroup::MAX_LISTS {
                 return;
@@ -202,7 +226,8 @@ impl App {
         if name.is_empty() || name == old {
             return;
         }
-        self.update_change_lists(repo, |lists| {
+        let old = old.to_owned();
+        self.update_change_lists(repo, move |lists| {
             if lists.iter().any(|l| l.name == name) {
                 return;
             }
@@ -222,6 +247,6 @@ impl App {
             return;
         };
         self.git.commit.forget_list(at);
-        self.update_change_lists(root, |lists| lists.retain(|l| l.name != name));
+        self.update_change_lists(root, move |lists| lists.retain(|l| l.name != name));
     }
 }

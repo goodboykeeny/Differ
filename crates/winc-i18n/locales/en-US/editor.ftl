@@ -8,7 +8,6 @@ editor-reading-progress = Reading “{ $name }”… { $percent }%
 editor-reading-failed = Couldn’t load “{ $name }”
 editor-open-in-browser = View in Browser
 editor-open-anyway = Open as Text
-editor-open-with-default-app = Open with Default App
 editor-retry = Retry
 editor-welcome-open = Open File or Folder
 editor-welcome-open-file = Open File
@@ -45,10 +44,11 @@ editor-large-no-multi-cursor = The file is too large for multi-cursor search
 
 editor-word-wrap-on-large = File too large to wrap
 editor-word-wrap-on-pending = Word wrap on (large file mode)
-editor-word-wrap-on-table = Column-aligned tables can’t be wrapped
+editor-word-wrap-on-table = Column-aligned tables can’t be wrapped; turn off “Align CSV and TSV Columns” to wrap them
 editor-word-wrap-on = Word wrap on
 editor-word-wrap-off = Word wrap off
 editor-fold-large = The file is too large to fold
+editor-bracket-guides-large = The file is too large to show bracket pair guides
 editor-large-whole-file = The file is too large for this operation on the whole file
 
 ## Bookmarks, symbols, definitions, and usages.
@@ -69,6 +69,7 @@ editor-symbol-variable = Variable
 editor-symbol-heading = Heading
 editor-symbol-section = Section
 editor-definition-no-name = No name to look up at the cursor
+editor-no-link = No link at the cursor
 editor-usages-not-found = No other usages of “{ $name }” found
 editor-definition-at-caret = The cursor is already at the definition of “{ $name }”
 editor-definition-not-found = No definition of “{ $name }” found
@@ -85,9 +86,15 @@ editor-places-bookmarks-count = { $count ->
         [one] { $count } bookmark
        *[other] { $count } bookmarks
     }
+editor-places-search-count = { $count ->
+        [one] { $count } result
+       *[other] { $count } results
+    }
 editor-places-no-match = No matching locations
 editor-places-usages-suffix = { " " }usages
 editor-places-definitions-suffix = { " " }definitions
+editor-places-definitions = Definitions
+editor-places-usages = Usages
 editor-places-bookmarks = Bookmarks
 
 ## Diff view.
@@ -121,6 +128,8 @@ editor-encoding-windows-1258 = Vietnamese (Windows 1258)
 editor-encoding-windows-874 = Thai (Windows 874)
 editor-encoding-lossy = Non-UTF-8
 editor-encoding-binary = Binary
+editor-encoding-unicode-escapes = Unicode Escapes (\uXXXX)
+editor-encoding-unicode-escapes-short = Unicode Escapes
 editor-encoding-unencodable = “{ $char }” can’t be saved in { $encoding }; use “Save with Encoding” to save as UTF-8
 
 ## Reading and writing files.
@@ -131,15 +140,37 @@ editor-large-identity = The file has multiple hard links or belongs to another u
 editor-large-handed-save = Large files can’t be saved as administrator
 editor-moved-while-saving = The file was moved while it was being saved
 editor-large-cannot-compare = The file is too large to compare
-editor-large-utf8-only = The file is too large; it can only be opened as UTF-8
+editor-compare-no-text = This tab has no text to compare
+editor-compare-clipboard-empty = The clipboard has no text
+editor-compare-changed = The files changed after they were compared. The comparison was refreshed.
+editor-compare-copy-edited = The file was edited after the copy. Undo it in the file’s tab.
+editor-compare-clipboard-too-large = The clipboard text is too large to compare
+editor-compare-clipboard-identical = “{ $name }” matches the clipboard
+editor-compare-clipboard-identical-selection = The selection matches the clipboard
+editor-compare-clipboard-title = Clipboard ↔ { $name }
+editor-compare-saved-untitled = “{ $name }” hasn’t been saved yet
+editor-compare-saved-failed = Couldn’t read “{ $name }”: { $error }
+editor-compare-saved-identical = “{ $name }” matches the saved version
+editor-compare-saved-title = Saved Version ↔ { $name }
+editor-compare-side-clipboard = Clipboard
+editor-compare-side-saved = Saved Version
+editor-compare-side-line = { $name }, line { $line }
+editor-compare-side-lines = { $name }, lines { $first }–{ $last }
+editor-large-no-unicode-escapes = The file is too large for Unicode escapes
+editor-remote-copy-no-cache = Can’t find a local cache folder; large remote files are copied there before they open
 editor-file-read-only = The file is read-only
 editor-temp-file-failed = Couldn’t create a temporary file
 editor-large-original-truncated = Reading the original file failed or it was truncated; the content is incomplete
 editor-paste-cannot-copy = Can’t copy this item
 editor-paste-into-itself = Can’t copy an item into itself
+editor-download-skipped-special = not a regular file
+editor-download-skipped-link-missing = symbolic link target not found
+editor-download-skipped-link-folder = symbolic link to a folder
+editor-download-skipped-link-loop = symbolic link loop
 editor-open-binary = This file is binary and can’t be opened
 editor-open-too-large = The file is too large ({ $size } MB); the limit is { $limit } GB
 editor-unreadable-not-found = The file doesn’t exist
+editor-new-file = New file, written to disk when saved
 editor-unreadable-permission = No permission to read the file
 editor-unreadable-failed = Reading failed ({ $error })
 editor-unsupported-image = Image
@@ -158,6 +189,7 @@ editor-size-bytes = { $count ->
 ## External programs.
 
 editor-process-timeout = Timed out
+editor-latex-stalled = The compile produced no output for { $minutes } minutes and was stopped
 editor-process-too-large = Too much output
 editor-process-cancelled = Cancelled
 editor-process-no-stdout = Couldn’t get standard output
@@ -215,6 +247,15 @@ editor-vim-help-supported = supported
 editor-vim-help-unsupported = unsupported
 editor-vim-help-ex = Command-line commands (the bracketed part is optional)
 editor-vim-help-options = Options for :set (abbreviation in parentheses)
+editor-vim-help-lists = Lists and read-only views (file tree, search results, outline, commit list, Git log, read-only previews)
+editor-vim-help-list-move = Move up and down
+editor-vim-help-list-ends = Move to the first or last row
+editor-vim-help-list-page = Page down or up
+editor-vim-help-list-fold = Collapse or expand (lists only)
+editor-vim-help-list-open = Open (lists only)
+editor-vim-help-list-focus = Move focus between the sidebar, editor and terminal
+editor-vim-help-tree = File tree
+editor-vim-key-notice = { $key } was handled by Vim, so { $action } didn’t run
 
 ## Copy and paste.
 
@@ -235,9 +276,12 @@ editor-paste-copy-failed = Couldn’t copy “{ $name }”: { $error }
 editor-paste-failed = Couldn’t paste “{ $name }”: { $error }
 editor-paste-image-save-first = Save this file first; the image will be saved in its folder
 editor-paste-image-markdown-only = Images can only be pasted into Markdown files or the file tree
-editor-paste-image-save-failed = Couldn’t save the image: { $error }
+editor-paste-image-save-failed = Couldn’t save the image to “{ $folder }”: { $error }
+editor-paste-link-skipped = The document changed before the paste finished; the files were saved, but no links were inserted
 editor-paste-clipboard-empty = The clipboard is empty
 editor-paste-clipboard-unavailable = Couldn’t write to the system clipboard
+editor-copied-image = Copied image
+editor-copy-image-failed = Couldn’t copy the image: { $error }
 editor-paste-copy-name = { $stem } copy{ $ext }
 editor-paste-copy-name-numbered = { $stem } copy { $number }{ $ext }
 
@@ -247,8 +291,46 @@ hex-offset = Offset
 hex-status-offset = Offset { $offset }
 hex-status-selected = Offset { $offset } · { $count } bytes selected
 hex-copy-too-large = The selection is larger than { $limit }, so it wasn't copied
+hex-copy-failed = Couldn’t read the selected bytes: { $error }
 hex-goto-title = Go to Offset
 hex-goto-placeholder = 0x4E or 78
 hex-goto-total = { $size } in total
 editor-readonly-hex = The hex view is read-only
 editor-definition-in-dependencies = “{ $name }” isn’t defined in the project; searching dependencies…
+
+## HTTP request files.
+
+editor-http-sending = Sending request…
+editor-http-cancel = Cancel Request
+editor-http-cancelled = Request canceled
+editor-http-received = Received { $status } in { $millis } ms
+editor-http-failed = Couldn’t send the request: { $error }
+editor-http-no-request = No request at the cursor
+editor-http-undefined-variable = Couldn’t send the request: the variable “{ $name }” isn’t defined
+editor-http-response-title = Response: { $request }
+editor-http-binary-body = { $size ->
+    [one] (Binary content, { $size } byte)
+   *[other] (Binary content, { $size } bytes)
+}
+editor-http-body-truncated = { $size ->
+    [one] (Showing the first { $shown } of { $size } byte)
+   *[other] (Showing the first { $shown } of { $size } bytes)
+}
+editor-http-curl-missing = curl wasn’t found
+editor-http-too-large = The response is too large
+
+## Pretty-printing and minifying JSON.
+
+editor-json-not-found = No JSON found
+editor-json-invalid = Couldn’t { $action ->
+        [compact] minify
+       *[pretty] pretty-print
+    } JSON: invalid syntax at line { $line }, column { $column }
+editor-json-incomplete = Couldn’t { $action ->
+        [compact] minify
+       *[pretty] pretty-print
+    } JSON: the content ends before the JSON is complete
+editor-json-too-deep = Couldn’t { $action ->
+        [compact] minify
+       *[pretty] pretty-print
+    } JSON: nesting is deeper than { $depth } levels

@@ -8,9 +8,29 @@ impl App {
     /// 返回命令 `command` 的菜单项文字。
     pub(crate) fn menu_label(&self, command: MenuCommand) -> MenuLabel {
         match command {
-            MenuCommand::OpenRecent(i) => self.recent_label(i),
+            MenuCommand::OpenRecent(i) | MenuCommand::RemoveRecentFolder(i) => self.recent_label(i),
             MenuCommand::GroupFolder(i, j) => self.group_folder_label(i, j),
-            MenuCommand::ShowTab(i) => self.tab_list_label(i),
+            MenuCommand::ShowTab(i) | MenuCommand::CompareWithTab(i) => self.tab_list_label(i),
+            MenuCommand::CompareWithActive => {
+                let name = self.editor.active().map(|doc| doc.name().into_owned());
+                let name = name.unwrap_or_default();
+                MenuLabel::plain(&t!("menu-compare-with-tab", name = name))
+            }
+            MenuCommand::LspProblem(i) => self.lsp_problem_label(i),
+            MenuCommand::LspProblemFile(i) => self.lsp_problem_file(i),
+            MenuCommand::LspProblemsHidden => self.lsp_problems_hidden_label(),
+            MenuCommand::LspApplyAction(i) => self.lsp_action_label(i),
+            MenuCommand::LspActionGroup(i) => self.lsp_action_group_label(i),
+            MenuCommand::LatexProblem(i) => self.latex_problem_label(i),
+            MenuCommand::ImportTheme(i) => MenuLabel::plain(
+                self.settings
+                    .theme_sources
+                    .get(i)
+                    .map_or("", |source| &source.name),
+            ),
+            MenuCommand::NamedTheme(dark, i) => {
+                MenuLabel::plain(self.themes.list(dark).get(i).map_or("", ThemeEntry::name))
+            }
             MenuCommand::ImportKeymap(i) => {
                 let source = self.settings.import_sources.get(i);
                 let name = source.map_or("", |s| s.name.as_str());
@@ -21,10 +41,11 @@ impl App {
                 }
             }
             MenuCommand::RunSelect(i) => {
-                let config = self.run.list.get(i);
+                let entry = self.run.list.get(i);
                 // 名字就是命令时不重复显示。
-                let subtitle = config.and_then(|c| {
-                    if self.config_running(c) {
+                let subtitle = entry.and_then(|e| {
+                    let c = &e.config;
+                    if self.config_running(e) {
                         Some(t!(
                             "terminal-run-menu-running",
                             command = c.command.as_str()
@@ -34,7 +55,7 @@ impl App {
                     }
                 });
                 MenuLabel {
-                    title: config.map(|c| c.name.clone()).unwrap_or_default(),
+                    title: entry.map(|e| self.run.label(e)).unwrap_or_default(),
                     subtitle,
                     tooltip: None,
                 }
@@ -46,7 +67,7 @@ impl App {
                 t!("menu-git-unstage")
             }),
             MenuCommand::TerminalDock => {
-                let title = if self.terminal_right() {
+                let title = if self.terminal_group_right() {
                     t!("terminal-dock-bottom")
                 } else {
                     t!("terminal-dock-right")
@@ -57,7 +78,7 @@ impl App {
                     tooltip: None,
                 }
             }
-            MenuCommand::NewTerminalShell(i) => {
+            MenuCommand::NewTerminalShell(i) | MenuCommand::NewEditorTerminalShell(i) => {
                 let shell = self.terminal_shell_list().into_iter().nth(i);
                 MenuLabel {
                     title: shell.as_ref().map(|s| s.name.clone()).unwrap_or_default(),
@@ -95,6 +116,21 @@ impl App {
                     tooltip: None,
                 }
             }
+            MenuCommand::FontDefault
+                if matches!(
+                    &self.overlays.context_menu,
+                    Some(ContextMenu {
+                        target: MenuTarget::Font(Setting::MarkdownFont),
+                        ..
+                    })
+                ) =>
+            {
+                MenuLabel {
+                    title: t!("settings-markdown-font-default").to_owned(),
+                    subtitle: None,
+                    tooltip: None,
+                }
+            }
             MenuCommand::OpenRecentInNewWindow(i) => {
                 let label = self.recent_label(i);
                 MenuLabel {
@@ -103,6 +139,22 @@ impl App {
                 }
             }
             MenuCommand::ToolAuto | MenuCommand::ToolPreset(_) => self.tool_label(command),
+            MenuCommand::LspServerChoice(i) => self.lsp_server_label(i),
+            MenuCommand::LspLogOf(i) => match &self.overlays.context_menu {
+                Some(ContextMenu {
+                    target: MenuTarget::Lsp(id),
+                    ..
+                }) => self.lsp_log_label(*id, i),
+                _ => MenuLabel::plain(""),
+            },
+            MenuCommand::LogSquashCommits => {
+                let target = self.overlays.context_menu.as_ref().map(|m| &m.target);
+                let count = match target {
+                    Some(MenuTarget::LogCommits(oids)) => oids.len(),
+                    _ => 0,
+                };
+                MenuLabel::plain(&t!("menu-log-squash-count", count = count))
+            }
             MenuCommand::LogCheckout | MenuCommand::LogCherryPick | MenuCommand::LogNewWorktree => {
                 self.log_commit_label(command)
             }
@@ -126,13 +178,6 @@ impl App {
             MenuCommand::CommitMessage(_) | MenuCommand::CommitCoAuthor(_) => self
                 .compose_menu_label(command)
                 .unwrap_or_else(|| MenuLabel::plain("")),
-            MenuCommand::FormBase(0) => match self.git.branches.iter().find(|b| b.current) {
-                Some(b) => MenuLabel::plain(&t!("menu-form-base-current-branch", branch = &b.name)),
-                None => MenuLabel::plain(t!("menu-form-base-current-commit")),
-            },
-            MenuCommand::FormBase(i) => {
-                MenuLabel::plain(self.git.branches.get(i - 1).map_or("", |b| b.name.as_str()))
-            }
             MenuCommand::FormRemote(i) => {
                 MenuLabel::plain(self.git.remotes.get(i).map_or("", String::as_str))
             }
@@ -151,23 +196,25 @@ impl App {
         }
     }
 
-    /// 日志里提交菜单的文字：有本地分支指着这个提交时「签出「dev」」；拣选写明拣到哪个分支。
+    /// 日志或提交历史里提交菜单的文字：有本地分支指向该提交时「签出「dev」」；拣选写明拣到
+    /// 哪个分支。
     fn log_commit_label(&self, command: MenuCommand) -> MenuLabel {
-        let Some(ContextMenu {
-            target: MenuTarget::LogCommit(oid),
-            ..
-        }) = &self.overlays.context_menu
-        else {
+        let Some(ContextMenu { target, .. }) = &self.overlays.context_menu else {
             return MenuLabel::plain(command.label());
         };
+        let (oid, in_log) = match target {
+            MenuTarget::LogCommit(oid) => (oid, true),
+            MenuTarget::HistoryCommit(oid) => (oid, false),
+            _ => return MenuLabel::plain(command.label()),
+        };
         match command {
-            MenuCommand::LogCheckout => match self.log_checkout_branch(oid) {
+            MenuCommand::LogCheckout => match self.log_checkout_branch(oid, in_log) {
                 Some(branch) => MenuLabel::plain(&t!("menu-log-checkout-branch", branch = branch)),
                 None => MenuLabel::plain(command.label()),
             },
-            // 有能签出的本地分支指着它时签出那个分支，否则游离地签出提交；建在哪儿写在悬停提示里。
+            // 有能签出的本地分支指着它时签出那个分支，否则游离地签出提交；建在哪里写在悬停提示里。
             MenuCommand::LogNewWorktree => {
-                let branch = self.log_checkout_branch(oid);
+                let branch = self.log_checkout_branch(oid, in_log);
                 let branch = branch.and_then(|b| self.log_worktree_branch(&b));
                 let (title, dir) = match branch {
                     Some(b) => (t!("menu-log-new-worktree-branch", branch = &b.name), b.name),
@@ -246,11 +293,18 @@ impl App {
             (MenuCommand::GitContinue, _) => Some(t!("menu-git-continue-desc").to_owned()),
             (MenuCommand::GitSkip, _) => Some(t!("menu-git-skip-desc").to_owned()),
             (MenuCommand::GitAbort, _) => Some(t!("menu-git-abort-desc").to_owned()),
-            (MenuCommand::GitPush, Some(up)) if ahead > 0 => {
-                Some(t!("menu-git-push-ahead", count = ahead, upstream = up))
+            // 推送写实际的去向，取不到时按上游。
+            (MenuCommand::GitPush, Some(up)) => {
+                let target = self.git.push_target.as_deref().unwrap_or(up);
+                Some(match ahead {
+                    0 => t!("menu-git-push-up-to-date", target = target),
+                    _ => t!("menu-git-push-ahead", count = ahead, target = target),
+                })
             }
-            (MenuCommand::GitPush, Some(up)) => Some(t!("menu-git-push-up-to-date", upstream = up)),
-            (MenuCommand::GitPush, None) => Some(t!("menu-git-push-set-upstream", branch = here)),
+            (MenuCommand::GitPush, None) => Some(match self.publish_elsewhere(here) {
+                Some(target) => t!("menu-git-push-publish-to", branch = here, target = target),
+                None => t!("menu-git-push-set-upstream", branch = here),
+            }),
             // 平时的拉取写明这次是合并还是变基（设置 `git.pull`）。
             (MenuCommand::GitPull, Some(up)) => {
                 let detail = match behind {
@@ -269,7 +323,7 @@ impl App {
             ) => Some(t!("menu-git-pull-no-upstream").to_owned()),
             _ => None,
         };
-        // 新工作树建在哪儿写在悬停提示里，与日志菜单相同。
+        // 新工作树建在哪里写在悬停提示里，与日志菜单相同。
         let tooltip = match command {
             MenuCommand::GitBranch(BranchOp::NewWorktree, i) => (self.git.branches.get(i))
                 .map(|b| self.worktree_dir_hint(crate::app::git::branch::local_name(b))),
@@ -282,8 +336,8 @@ impl App {
         }
     }
 
-    /// 返回格式化（修复）工具菜单中一项的文字：「自动」下方写着当前自动选中的工具；
-    /// 预设下方写着该预设的命令，没装的在名字后面注明「（未安装）」。
+    /// 返回格式化（修复）工具菜单中一项的文字：「自动」下方显示当前自动选中的工具；
+    /// 预设下方显示该预设的命令，没装的在名字后面注明「（未安装）」。
     fn tool_label(&self, command: MenuCommand) -> MenuLabel {
         let preset = match command {
             MenuCommand::ToolPreset(i) => PRESETS.get(i),
@@ -313,8 +367,9 @@ impl App {
                 tooltip: None,
             };
         };
-        let title = match self.format.formatter.has(preset.program()) {
+        let title = match self.program_installed(preset.program()) {
             Some(false) => t!("menu-tool-not-installed", name = preset.name),
+            None if self.tool_lookup_ended() => t!("menu-tool-status-unknown", name = preset.name),
             _ => preset.name.to_owned(),
         };
         MenuLabel {
@@ -329,7 +384,7 @@ impl App {
     /// 标题为标签上的名字；存在同名标签时，标题下方以小字显示标签栏所标的上级目录，
     /// 用于区分同名文件。完整路径显示在悬停提示中（主目录显示为 `~`）。
     fn tab_list_label(&self, i: usize) -> MenuLabel {
-        let docs = &self.editor.documents;
+        let docs = self.editor.tabs();
         let Some(doc) = docs.get(i) else {
             return MenuLabel::plain("");
         };

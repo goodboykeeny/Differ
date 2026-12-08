@@ -85,7 +85,11 @@ impl App {
     ///
     /// 查找条未打开或查找内容为空时返回 `false`，按键交给编辑区。
     pub(in crate::app) fn select_all_matches(&mut self) -> bool {
-        if !self.bars.find.open || self.bars.search.query.is_empty() || self.diff_active() {
+        if !self.bars.find.open
+            || self.bars.search.query.is_empty()
+            || self.diff_active()
+            || self.combined_active()
+        {
             return false;
         }
         let Some(doc) = self
@@ -98,9 +102,10 @@ impl App {
         if !doc.edits_text() {
             return false;
         }
-        // 通常按时间片分段查找；此处需要全部结果，因此一次查找完毕。
+        // 选区只使用前 `MAX_MATCHES` 处匹配，达到上限即可结束等待。
         self.bars.search.update(doc);
-        while !self.bars.search.is_complete() {
+        self.bars.find.pending_jump = None;
+        while !self.bars.search.prepare_first_window() {
             self.bars.search.update(doc);
         }
         let matches = self.bars.search.matches();
@@ -113,7 +118,7 @@ impl App {
         let all = matches.iter().map(|&(a, b)| Selection::new(a, b)).collect();
         doc.record_cursors();
         doc.set_selections(all, primary);
-        if self.bars.search.is_truncated() {
+        if self.bars.search.exceeds_match_limit() || !self.bars.search.is_counted() {
             let count = winc_editor::MAX_MATCHES;
             self.flash(t!("editor-too-many-matches", count = count));
         }
@@ -167,24 +172,21 @@ impl App {
     /// 返回窗口坐标 (`x`, `y`)（逻辑像素）处的（行，显示列），用于列选择。
     ///
     /// 列按鼠标横坐标计算，可以超过行尾；位置在最后一行之下时取最后一行。
-    /// 自动换行时按点击位置换算，列选择以整行为单位。
+    /// 自动换行时换算为整行中的显示列，列选择以整行为单位。
     pub(in crate::app) fn line_cell_at(&self, x: f32, y: f32) -> Option<(usize, usize)> {
         let doc = self.editor.active()?;
-        let tab_width = self.editor.active_tab_width();
-        if doc.is_wrapping() {
-            let pos = self.pos_at(x, y)?;
-            let (line, col) = doc.text().pos_to_line_col(pos);
-            return Some((line, doc.col_to_cell(line, col, tab_width)));
-        }
         let t = self.layout.text;
         let row = (f64::from((y - t.y) / self.fonts.line_height) + doc.scroll_line)
             .floor()
             .max(0.0) as usize;
-        let line = doc.line_of_row(row.min(doc.row_count().saturating_sub(1)));
-        let cell = ((x - (t.x + TEXT_PAD - doc.scroll_x)) / self.metrics.cell)
+        let row = row.min(doc.row_count().saturating_sub(1));
+        let cell = ((x - (t.x + self.text_pad() - doc.scroll_x)) / self.metrics.cell)
             .round()
             .max(0.0) as usize;
-        Some((line, cell))
+        if doc.is_wrapping() {
+            return Some(doc.column_in_row(row, cell, self.editor.active_tab_width()));
+        }
+        Some((doc.line_of_row(row), cell))
     }
 
     /// 处理列选择的拖动：从按下处 `anchor`（行，显示列）选到鼠标所在处；拖出边缘时自动滚动。
@@ -225,7 +227,7 @@ impl App {
     }
 
     /// 选区变化后滚动到主光标，并使光标重新开始闪烁。
-    fn cursors_changed(&mut self) {
+    pub(in crate::app) fn cursors_changed(&mut self) {
         self.tell_cursors_capped();
         self.ensure_caret_visible();
         self.reset_blink();

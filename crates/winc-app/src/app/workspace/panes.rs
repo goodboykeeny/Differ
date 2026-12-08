@@ -4,6 +4,10 @@
 //! 它换到前台（[`App::with_pane`]），完成后换回。
 
 use winc_editor::panes::{Axis, Node, PaneId};
+use winit::event::MouseButton;
+
+mod expand;
+mod motion;
 
 use super::*;
 use crate::app::Scrollbars;
@@ -13,12 +17,26 @@ use crate::app::preview::PanePreview;
 
 /// 分隔线的粗细（逻辑像素）。
 pub(crate) const DIVIDER: f32 = 1.0;
-/// 分隔线两侧各放宽的可拖动范围（逻辑像素，经验值）。
-const GRIP: f32 = 3.0;
-/// 拆分后每一侧的最小宽度或高度（逻辑像素，经验值）。
-const PANE_MIN: f32 = 160.0;
-/// 拖动标签时，鼠标离窗格边缘不足窗格宽或高的这一比例就拆分，否则放进窗格。
-const DROP_EDGE: f32 = 1.0 / 3.0;
+/// 分隔线两侧各放宽的可拖动范围（逻辑像素，取自调参）。
+pub(crate) const GRIP: f32 = 3.0;
+/// 拆分后每一侧的最小宽度或高度（逻辑像素，取自调参）。
+pub(crate) const PANE_MIN: f32 = 160.0;
+/// 拖动标签或文件时贴着窗格边缘、放下会拆分的一条的宽度：窗格宽或高的这一比例，限制在
+/// [`DROP_EDGE_MIN`] 至 [`DROP_EDGE_MAX`] 之间。
+///
+/// 取自调参：大窗格中只有贴边的窄条拆分，其余位置都在窗格中打开；窄窗格的边缘仍便于拖中。
+const DROP_EDGE: f32 = 0.1;
+/// 拆分边缘的最小宽度（逻辑像素），见 [`DROP_EDGE`]。
+const DROP_EDGE_MIN: f32 = 32.0;
+/// 拆分边缘的最大宽度（逻辑像素），见 [`DROP_EDGE`]。
+const DROP_EDGE_MAX: f32 = 96.0;
+
+/// 返回宽或高为 `len`（逻辑像素）的窗格贴边拆分的一条的宽度（见 [`DROP_EDGE`]），不超过一半。
+pub(crate) fn drop_edge(len: f32) -> f32 {
+    (len * DROP_EDGE)
+        .clamp(DROP_EDGE_MIN, DROP_EDGE_MAX)
+        .min(len / 2.0)
+}
 
 /// 一个窗格的位置。
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -40,6 +58,8 @@ pub(crate) struct Divider {
     pub index: usize,
     /// 拆分的方向。
     pub axis: Axis,
+    /// 这次排版生效的比例：展开前台窗格时与窗格树中保存的不同。
+    pub share: f32,
     /// 画出的线。
     pub line: Rect,
     /// 被拆分的整块区域：拖动时按它换算比例。
@@ -86,7 +106,20 @@ pub(crate) struct PaneUi {
     pub drawing_background: bool,
     /// 这一次从系统拖进来的文件拆出的窗格：同一次拖进来的其余文件也开在这里。
     pub dropped_into: Option<PaneId>,
-    /// 前台以外各窗格的标签栏和滚动条。
+    /// [`App::with_pane`] 期间用户的前台窗格：其他窗格临时换到前台时，展开前台窗格的排版仍按它。
+    front: Option<PaneId>,
+    /// 按住鼠标期间保持展开的窗格和按下的键：按在压小的窗格上换了前台时，这次按下按按下时看到的
+    /// 布局处理，松开这个键后才展开新的前台窗格（见 [`App::press_pane`]、[`App::end_pane_hold`]）。
+    hold: Option<(PaneId, MouseButton)>,
+    /// 上一次排版展开的窗格；没有展开时为 `None`。展开的窗格换了时据此结束窗格过渡，窗格因此
+    /// 移动时作废连击记录（见 `App::after_expanded_change`）。
+    expanded_pane: Option<PaneId>,
+    /// 窗格增减后的过渡：变化之前的编辑区卡片在新布局上淡出（见 `motion.rs`）。
+    pub(crate) motion: Option<motion::PaneMotion>,
+    /// 测试中没有窗口时仍播放过渡。
+    #[cfg(test)]
+    pub(crate) animate_without_window: bool,
+    /// 前台以外各窗格的标签栏、滚动条、预览和日志视图的状态。
     parked: Vec<ParkedPane>,
 }
 
@@ -99,6 +132,11 @@ struct ParkedPane {
     /// 只用其中 [`PANE_AREAS`] 的部分。
     scrollbars: Scrollbars,
     preview: PanePreview,
+    /// 日志视图在绘制时更新的状态。
+    log: crate::app::git::log::LogFrame,
+    /// 最近一次从前台换下时的标签栏控件：标签、新建和列表按钮、预览切换与浏览器按钮。
+    /// 绘制该窗格时临时换到前台，换回后随之更新。
+    controls: Vec<Rect>,
 }
 
 impl ParkedPane {
@@ -110,6 +148,8 @@ impl ParkedPane {
             hits: Vec::new(),
             scrollbars: Scrollbars::default(),
             preview: PanePreview::default(),
+            log: Default::default(),
+            controls: Vec::new(),
         }
     }
 }
@@ -117,7 +157,6 @@ impl ParkedPane {
 impl App {
     /// 按窗格树划分编辑区卡片，并把前台窗格的位置设为编辑区；没有拆分时什么也不改。
     pub(in crate::app) fn place_panes(&mut self) {
-        self.panes.rects.clear();
         self.panes.dividers.clear();
         self.panes.card = None;
         let l = self.layout;
@@ -128,13 +167,38 @@ impl App {
             l.editor.bottom() - l.top_bar.y,
         );
         self.panes.area = card;
+        let tree = self.editor.panes.tree.clone();
+        // 保持的窗格已不在树中（按住期间关掉了）：保持到此结束，下一次按在压小的窗格上重新开始。
+        if self.panes.hold.is_some_and(|(p, _)| !tree.contains(p)) {
+            self.panes.hold = None;
+        }
+        let front = (self.editor.panes.expanded).then(|| {
+            (self.panes.hold.map(|(p, _)| p))
+                .or(self.panes.front)
+                .unwrap_or(self.editor.panes.focused)
+        });
+        let changed = front != self.panes.expanded_pane;
+        // 只在展开的窗格变了时留下排版前的位置作比较；平常保留列表的容量，每次排版不另分配。
+        let before = if changed {
+            std::mem::take(&mut self.panes.rects)
+        } else {
+            self.panes.rects.clear();
+            Vec::new()
+        };
+        // 展开的窗格从一个换成另一个时不做过渡，并结束正在进行的过渡：淡出期间画面是旧布局，
+        // 点击却按新布局处理。开启、关闭展开时的过渡照常。
+        if changed && self.panes.expanded_pane.is_some() && front.is_some() {
+            self.panes.motion = None;
+        }
+        self.panes.expanded_pane = front;
         if !self.editor.panes.is_split() {
+            self.after_expanded_change(changed, &before);
             return;
         }
         self.panes.card = Some(l.editor);
         let mut index = 0;
-        let tree = self.editor.panes.tree.clone();
-        self.place_node(&tree, card, &mut index);
+        self.place_node(&tree, card, front, &mut index);
+        self.after_expanded_change(changed, &before);
         let focused = self.editor.panes.focused;
         if let Some(rects) = self.panes.rects.iter().find(|r| r.id == focused).copied() {
             self.use_pane_rects(rects);
@@ -150,7 +214,8 @@ impl App {
         }
     }
 
-    fn place_node(&mut self, node: &Node, area: Rect, index: &mut usize) {
+    /// 把 `node` 排进 `area`；`front` 是展开的前台窗格，不展开时为 `None`。
+    fn place_node(&mut self, node: &Node, area: Rect, front: Option<PaneId>, index: &mut usize) {
         match node {
             Node::Pane(id) => {
                 let rects = self.pane_rects(*id, area);
@@ -164,15 +229,25 @@ impl App {
             } => {
                 let at = *index;
                 *index += 1;
-                let (a, line, b) = split_area(area, *axis, *share);
+                let size = match axis {
+                    Axis::Row => area.w,
+                    Axis::Column => area.h,
+                };
+                let share = (front)
+                    .and_then(|front| {
+                        expand::expanded_share(*axis, size, *share, first, second, front)
+                    })
+                    .unwrap_or(*share);
+                let (a, line, b) = split_area(area, *axis, share);
                 self.panes.dividers.push(Divider {
                     index: at,
                     axis: *axis,
+                    share,
                     line,
                     span: area,
                 });
-                self.place_node(first, a, index);
-                self.place_node(second, b, index);
+                self.place_node(first, a, front, index);
+                self.place_node(second, b, front, index);
             }
         }
     }
@@ -240,10 +315,13 @@ impl App {
             return false;
         }
         self.settle_editor_glide();
+        // 换下的窗格保留当前的标签栏控件，系统命中测试据此把它们排除在标题栏之外；临时换到前台
+        // 再换回（悬停判断、绘制提示等）后也不丢失。
+        let controls = self.tab_bar_controls();
         if !self.editor.focus_pane(pane) {
             return false;
         }
-        // 前台的标签栏、滚动条和预览与窗格 `pane` 收着的直接交换，交换下来的收给 `old`。
+        // 前台的标签栏、滚动条和预览与窗格 `pane` 保存的直接交换，交换下来的存入 `old`。
         let at = self.panes.parked.iter().position(|p| p.id == pane);
         let mut parked = match at {
             Some(at) => self.panes.parked.remove(at),
@@ -251,6 +329,7 @@ impl App {
         };
         self.exchange_pane_ui(&mut parked);
         parked.id = old;
+        parked.controls = controls;
         self.panes.parked.push(parked);
         self.forget_closed_panes();
         true
@@ -262,9 +341,11 @@ impl App {
         std::mem::swap(&mut self.hits.tabs, &mut parked.hits);
         (self.scroll.bars).exchange(&mut parked.scrollbars, &PANE_AREAS);
         self.preview.exchange(&mut parked.preview);
+        self.git.log.exchange_frame(&mut parked.log);
+        parked.controls.clear();
     }
 
-    /// 把前台窗格的标签栏、滚动条和预览收给窗格 `id`，前台换上空白的。
+    /// 把前台窗格的标签栏、滚动条和预览存入窗格 `id`，前台换上空白的。
     fn park_pane_ui(&mut self, id: PaneId) {
         let mut parked = ParkedPane::new(id);
         self.exchange_pane_ui(&mut parked);
@@ -272,7 +353,7 @@ impl App {
         self.panes.parked.push(parked);
     }
 
-    /// 前台换上窗格 `id` 收着的标签栏、滚动条和预览；没有收着时换上空白的。
+    /// 前台换上窗格 `id` 保存的标签栏、滚动条和预览；没有保存时换上空白的。
     fn unpark_pane_ui(&mut self, id: PaneId) {
         let at = self.panes.parked.iter().position(|p| p.id == id);
         let mut parked = match at {
@@ -282,21 +363,23 @@ impl App {
         self.exchange_pane_ui(&mut parked);
     }
 
-    /// 前台以外的各窗格收着的预览状态。
+    /// 前台以外的各窗格保存的预览状态。
     pub(crate) fn parked_previews(&self) -> impl Iterator<Item = &PanePreview> {
         self.panes.parked.iter().map(|p| &p.preview)
     }
 
-    /// 丢掉已经合并掉的窗格收着的标签栏、滚动条和预览。
+    /// 丢掉已经合并掉的窗格保存的标签栏、滚动条和预览。
     pub(in crate::app) fn forget_closed_panes(&mut self) {
         let alive = self.editor.panes.tree.panes();
         self.panes.parked.retain(|p| alive.contains(&p.id));
+        self.caches.minimap.get_mut().retain_panes(&alive);
     }
 
     /// 把前台换成窗格 `pane`（点击、快捷键）：换完重新排版，焦点回到编辑区。
     pub(in crate::app) fn focus_pane(&mut self, pane: PaneId) {
         if self.switch_pane(pane) {
             self.focus = Focus::Editor;
+            self.activate_editor_terminal();
             self.relayout();
             self.request_redraw();
         }
@@ -306,7 +389,7 @@ impl App {
     pub(crate) fn with_pane<T>(&mut self, pane: PaneId, f: impl FnOnce(&mut App) -> T) -> T {
         let back = self.editor.panes.focused;
         let rects = self.panes.rects.iter().find(|r| r.id == pane).copied();
-        // 前台窗格的平滑滚动留到换回来以后接着走。
+        // 前台窗格的平滑滚动留到换回来以后继续走。
         let glide = self.scroll.glide.take();
         let switched = rects.is_some() && self.switch_pane(pane);
         let Some(rects) = rects.filter(|_| switched) else {
@@ -314,12 +397,27 @@ impl App {
             return f(self);
         };
         let saved = (self.layout, self.git.merge.geometry());
+        let terminal = (self.terminal.group_at, self.terminal.panel_at);
+        // 期间若重新排版，展开的仍是用户的前台窗格，而不是临时换上来的 `pane`；嵌套调用时保留
+        // 最外层记下的。
+        let front = self.panes.front.replace(self.panes.front.unwrap_or(back));
+        if let Some(at) = self
+            .editor
+            .active()
+            .filter(|doc| doc.terminal)
+            .and_then(|doc| self.editor_terminal_group(doc.id))
+        {
+            self.rotate_terminal_group(at);
+        }
         self.use_pane_rects(rects);
         self.place_editor_parts();
         self.sync_wrap();
         let result = f(self);
         self.switch_pane(back);
+        self.panes.front = front;
         self.layout = saved.0;
+        self.rotate_terminal_group(terminal.0);
+        self.terminal.panel_at = terminal.1;
         self.git.merge.set_geometry(saved.1);
         self.sync_wrap();
         self.scroll.glide = glide;
@@ -341,6 +439,7 @@ impl App {
         let buttons = (
             std::mem::take(&mut fx.preview),
             std::mem::take(&mut fx.browser),
+            std::mem::take(&mut fx.run_file),
             fx.preview_mode.take(),
         );
         let under = self.background_pane_at(x, y);
@@ -361,7 +460,7 @@ impl App {
             });
         }
         let fx = &mut self.motion.module_fx;
-        (fx.preview, fx.browser, fx.preview_mode) = buttons;
+        (fx.preview, fx.browser, fx.run_file, fx.preview_mode) = buttons;
         self.focus = focus;
         self.pointer.drag = drag;
         self.pointer.hover = if elsewhere { Hover::None } else { hover };
@@ -378,6 +477,7 @@ impl App {
         self.panes.hover = pane;
         let here = move |app: &mut App| {
             app.track_code_hover(x, y);
+            app.track_markdown_drag_hover(x, y);
             app.hover_at(x, y)
         };
         match pane {
@@ -415,7 +515,7 @@ impl App {
             .collect()
     }
 
-    /// `(x, y)` 是否被浮在窗格上面的提示框、菜单、对话框、设置或 `⌘P` 面板盖住：盖住时点击、
+    /// `(x, y)` 是否被浮在窗格上面的提示框、菜单、对话框、设置或 `⌘P` 面板遮住：遮住时点击、
     /// 滚动和悬停都交给它们。
     pub(in crate::app) fn overlay_covers(&self, x: f32, y: f32) -> bool {
         self.overlays.alert.is_some()
@@ -425,7 +525,7 @@ impl App {
             || (self.overlays.picker.open && self.layout.picker.contains(x, y))
     }
 
-    /// `(x, y)` 所在的前台以外的窗格；被浮层盖住时为 `None`。
+    /// `(x, y)` 所在的前台以外的窗格；被浮层遮住时为 `None`。
     pub(in crate::app) fn background_pane_at(&self, x: f32, y: f32) -> Option<PaneId> {
         if self.overlay_covers(x, y) {
             return None;
@@ -442,6 +542,11 @@ impl App {
             return self.panes.rects.clone();
         }
         vec![self.pane_rects(self.editor.panes.focused, self.panes.area)]
+    }
+
+    /// 整张编辑区卡片（含顶栏那一行）：拆分、分栏预览和三栏合并都在它以内。
+    pub(crate) fn editor_card(&self) -> Rect {
+        self.panes.area
     }
 
     /// `(x, y)` 所在的窗格（含它的标签栏）；没有拆分时为 `None`。
@@ -462,18 +567,19 @@ impl App {
         if y < body.y {
             return Some((pane, None));
         }
-        let rx = (x - body.x) / body.w.max(1.0);
-        let ry = (y - body.y) / body.h.max(1.0);
+        // 离各边的距离与该方向拆分的一条的宽度；落在几条里时取最近的边。
+        let (across, down) = (drop_edge(body.w), drop_edge(body.h));
         let edges = [
-            (rx, Axis::Row, true),
-            (1.0 - rx, Axis::Row, false),
-            (ry, Axis::Column, true),
-            (1.0 - ry, Axis::Column, false),
+            (x - body.x, across, Axis::Row, true),
+            (body.right() - x, across, Axis::Row, false),
+            (y - body.y, down, Axis::Column, true),
+            (body.bottom() - y, down, Axis::Column, false),
         ];
-        let (near, axis, before) = (edges.into_iter())
+        let edge = (edges.into_iter())
+            .filter(|&(distance, band, ..)| distance < band)
             .min_by(|a, b| a.0.total_cmp(&b.0))
-            .unwrap_or((1.0, Axis::Row, false));
-        Some((pane, (near < DROP_EDGE).then_some((axis, before))))
+            .map(|(.., axis, before)| (axis, before));
+        Some((pane, edge))
     }
 
     /// 放下时标出的区域：窗格 `pane` 整个（含标签栏那一行），拆分时是新窗格那一半。
@@ -553,8 +659,9 @@ impl App {
             self.open_path(path);
             return;
         }
+        self.capture_panes();
         self.focus_pane(pane);
-        let canonical = winc_config::files::canonicalize(path).unwrap_or_else(|_| path.into());
+        let canonical = self.editor.document_path(path);
         let had = (self.editor.tabs().iter()).any(|d| d.path.as_deref() == Some(&*canonical));
         self.open_path(path);
         // 没打开（读不了、被拒绝）时当前标签还是原来的，不拆。
@@ -581,7 +688,7 @@ impl App {
 
     /// 在窗格 `pane` 的标签栏上横坐标 `x` 处插入标签：插在第几个标签的位置，以及标出插入处的
     /// 竖线。
-    fn tab_slot_at(&self, pane: PaneRects, x: f32) -> (usize, Rect) {
+    pub(in crate::app) fn tab_slot_at(&self, pane: PaneRects, x: f32) -> (usize, Rect) {
         let hits = match self.panes.parked.iter().find(|p| p.id == pane.id) {
             Some(parked) => &parked.hits[..],
             None => &self.hits.tabs[..],
@@ -608,6 +715,7 @@ impl App {
         let Some(&first) = docs.first() else {
             return;
         };
+        self.capture_panes();
         let source = self.editor.panes.focused;
         self.settle_editor_glide();
         self.tabs.marked.clear();
@@ -643,8 +751,8 @@ impl App {
                     .move_document(index, to.min(self.editor.tab_count() - 1));
             }
         }
-        if !copy {
-            for doc in docs {
+        for doc in docs {
+            if !copy || self.editor.document(*doc).is_some_and(|doc| doc.terminal) {
                 self.editor.remove_from_pane(source, *doc);
             }
         }
@@ -653,6 +761,7 @@ impl App {
             self.activate_tab(index);
         }
         self.focus = Focus::Editor;
+        self.activate_editor_terminal();
         self.relayout();
         self.request_redraw();
     }
@@ -662,6 +771,16 @@ impl App {
         (self.panes.dividers.iter())
             .find(|d| grip(d).contains(x, y))
             .map(|d| d.index)
+    }
+
+    /// 前台以外各窗格保存的标签栏控件。
+    pub(in crate::app) fn background_tab_controls(&self) -> impl Iterator<Item = Rect> + '_ {
+        (self.panes.parked.iter()).flat_map(|p| p.controls.iter().copied())
+    }
+
+    /// 各窗格分隔线的拖动范围。
+    pub(in crate::app) fn pane_divider_grips(&self) -> impl Iterator<Item = Rect> + '_ {
+        self.panes.dividers.iter().map(grip)
     }
 
     /// 正被悬停或拖动的窗格分隔线。
@@ -697,6 +816,8 @@ impl App {
             Axis::Row => (span.x, span.w, x),
             Axis::Column => (span.y, span.h, y),
         };
+        // 展开前台窗格时先退出，拖动从眼前的布局开始。
+        self.keep_expanded_layout();
         if size < PANE_MIN * 2.0 {
             return;
         }
@@ -708,8 +829,10 @@ impl App {
         self.request_redraw();
     }
 
-    /// 双击分隔线：两侧恢复各占一半。
+    /// 双击分隔线：两侧恢复各占一半。展开前台窗格时先退出，其他拆分保留眼前的比例：所在一侧的
+    /// 长度因此改变时，其中的分隔线随之移动。
     pub(in crate::app) fn reset_pane_divider(&mut self, index: usize) {
+        self.keep_expanded_layout();
         if let Some(slot) = self.editor.panes.tree.share_mut(index) {
             *slot = 0.5;
         }
@@ -719,6 +842,7 @@ impl App {
 
     /// 向右（`Axis::Row`）或向下拆分前台窗格，新窗格打开当前标签。
     pub(in crate::app) fn split_editor(&mut self, axis: Axis) {
+        self.capture_panes();
         let old = self.editor.panes.focused;
         self.settle_editor_glide();
         if self.editor.split(axis).is_none() {
@@ -733,6 +857,7 @@ impl App {
 
     /// 把当前标签移到新拆出的窗格，原窗格里不再有它；窗格里只有这一个标签时不动。
     pub(in crate::app) fn move_to_split(&mut self, axis: Axis) {
+        self.capture_panes();
         let old = self.editor.panes.focused;
         let Some(doc) = self.editor.active().map(|d| d.id) else {
             return;
@@ -747,6 +872,7 @@ impl App {
 
     /// 合并全部窗格，标签都回到前台窗格。
     pub(in crate::app) fn unsplit_editor(&mut self) {
+        self.capture_panes();
         if !self.editor.panes.is_split() {
             return;
         }
@@ -812,6 +938,7 @@ impl App {
             tree: session_node(&self.editor.panes.tree, &order),
             panes,
             focused,
+            expanded: self.editor.panes.expanded,
         })
     }
 }

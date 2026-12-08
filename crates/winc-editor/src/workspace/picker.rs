@@ -9,34 +9,37 @@ mod scan;
 use fuzzy::*;
 use scan::*;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 
+use winc_search::Probe;
+
 use crate::background;
-use crate::workspace::tree::{HIDDEN, folder_prefixes, is_listed_file, walker};
+use crate::workspace::listing::probe_remote;
+use crate::workspace::tree::{folder_prefixes, is_listed_file, walker};
 use crate::workspace::watch::Changes;
 
-/// 索引收录的最大文件数（个，经验值）。
+/// 索引收录的最大文件数（个，取自调参）。
 ///
 /// 文件再多用户也无法逐个浏览，而且打分要遍历整张文件表。
 pub const MAX_FILES: usize = 200_000;
 /// 结果列表显示的最大条数（条）。
 pub const MAX_RESULTS: usize = 200;
-/// 单个查询词的最大长度（字符，经验值）；超过时截去多余的部分，正常输入不会达到。
+/// 单个查询词的最大长度（字符，取自调参）；超过时截去多余的部分，正常输入不会达到。
 const MAX_QUERY_CHARS: usize = 128;
 /// 后台忙碌时最多暂存的变化路径数（个），与目录监视一批变化的上限（`watch::MAX_PATHS`）相同。
 ///
 /// 超过该值时不再逐个记录，改为后台完成后整个重新遍历。
 const MAX_QUEUED: usize = 4096;
-/// 并行打分的文件数下限（个，经验值）。
+/// 并行打分的文件数下限（个，取自调参）。
 ///
 /// 待打分的文件少于该值时用一个线程算完，因为启动线程的开销更大。
 const PARALLEL_MIN: usize = 16_384;
-/// 打分使用的最大线程数（个，经验值）。
+/// 打分使用的最大线程数（个，取自调参）。
 ///
 /// 查询的开销主要在遍历文件表上，线程再多也不会明显变快，反而增加每次查询的调度开销。
 const MAX_THREADS: usize = 8;
@@ -62,6 +65,8 @@ struct Files {
     names: Vec<u32>,
     /// 文件太多、只收录了浅层目录时，收录的层数（从 1 起）；全部收录时为 `None`。
     layers: Option<usize>,
+    /// 有远端的目录没能列出文件，其中的文件不在表中。
+    failed: bool,
     /// 遍历过的目录（相对路径，不含根目录）。
     ///
     /// 被忽略的、因太深而未收录的目录不在其中，
@@ -267,11 +272,17 @@ pub struct FileIndex {
     files: Arc<Files>,
     /// 本窗口打开过、属于工作区但未被遍历收录的相对路径。排在索引文件的下标之后。
     opened: Vec<String>,
+    /// 快速打开中输入的工作区以外的文件：显示的路径（以 `/` 分隔）和完整路径，排在 `opened`
+    /// 之后，见 [`Self::outside`]。
+    outside: Option<(String, PathBuf)>,
     narrowing: Narrowing,
     /// 后台线程检查该标志，决定是否提前结束（换了工作区、关闭窗口、重新遍历时置位）。
     cancel: Option<Arc<AtomicBool>>,
-    /// 后台送回已建好、已更新的文件表的通道；表没有变化时送回 `None`。
-    receiver: Option<Receiver<Option<Files>>>,
+    /// 后台送回已建好、已更新的文件表的通道；没能更新（被取消、远端的目录没能查看）时送回
+    /// `None`。
+    receiver: Option<Receiver<Option<Patched>>>,
+    /// 后台更新时确认已不存在的文件和目录，由 [`Self::take_missing`] 取走。
+    missing: Vec<PathBuf>,
     /// 后台忙碌时收到的变化，后台完成后再处理。
     queued: Vec<PathBuf>,
     /// 后台忙碌时收到的变化超过 [`MAX_QUEUED`]：不再逐个记录，后台完成后整个重新遍历。
@@ -358,7 +369,10 @@ impl FileIndex {
         };
         spawn(Box::new(move || {
             let files = match job {
-                Job::Walk => Some(collect_all(&root, &extra, MAX_FILES, &worker_cancel)),
+                Job::Walk => Some(Patched {
+                    files: Some(collect_all(&root, &extra, MAX_FILES, &worker_cancel)),
+                    missing: Vec::new(),
+                }),
                 Job::Patch(paths) => patch(&root, &base, &paths, &worker_cancel),
             };
             // 发送失败说明界面一侧已不再需要结果，直接退出。
@@ -404,11 +418,18 @@ impl FileIndex {
         };
 
         let changed = match receiver.try_recv() {
-            Ok(Some(files)) => {
-                self.files = Arc::new(files);
-                self.opened.clear();
-                self.narrowing = Narrowing::default();
-                true
+            Ok(Some(patched)) => {
+                if let Some(root) = &self.root {
+                    let gone = patched.missing.iter().map(|rel| absolute_in(root, rel));
+                    self.missing.extend(gone);
+                }
+                let changed = patched.files.is_some();
+                if let Some(files) = patched.files {
+                    self.files = Arc::new(files);
+                    self.opened.clear();
+                    self.narrowing = Narrowing::default();
+                }
+                changed
             }
             Ok(None) => false,
             Err(TryRecvError::Empty) => return false,
@@ -440,7 +461,7 @@ impl FileIndex {
         let root = self.root.clone().unwrap_or_default();
         let outside = |path: &PathBuf| {
             (self.extra.iter()).any(|(label, folder)| {
-                path.starts_with(folder) || path.starts_with(root.join(label))
+                path.starts_with(folder) || path.starts_with(absolute_in(&root, label))
             })
         };
         if changes.rescan || changes.paths.iter().any(outside) {
@@ -473,7 +494,7 @@ impl FileIndex {
         }
     }
 
-    /// 索引是否已经就绪（要么建好了，要么本来就不需要建）。
+    /// 索引是否已经就绪（要么建好了，要么原本就不需要建）。
     pub fn is_ready(&self) -> bool {
         self.receiver.is_none()
     }
@@ -483,6 +504,17 @@ impl FileIndex {
         if let Some(cancel) = &self.cancel {
             cancel.store(true, Ordering::Relaxed);
         }
+    }
+
+    /// 是否有远端的目录没能列出文件；此时文件表不全，[`Self::refresh`] 会重试。
+    pub fn failed(&self) -> bool {
+        self.files.failed
+    }
+
+    /// 取走后台更新时确认已不存在的文件和目录（绝对路径）：调用方据此清理别处记着的这些路径，
+    /// 例如最近打开的文件。
+    pub fn take_missing(&mut self) -> Vec<PathBuf> {
+        std::mem::take(&mut self.missing)
     }
 
     /// 重新遍历目录。
@@ -514,6 +546,37 @@ impl FileIndex {
         query: &str,
         opened: impl Iterator<Item = &'a Path>,
     ) -> Vec<usize> {
+        self.keep_opened(opened);
+        self.search_files(query, self.quick_open_len())
+    }
+
+    /// 只在 `paths`（绝对路径）中查找，返回文件表下标：工作区外的路径不列出，文件表中没有的
+    /// （被忽略的文件）同 [`Self::search_with_opened`] 一样补入。
+    ///
+    /// 打分与快速打开相同，分数高的在前，同分时保持 `paths` 中的先后；查询为空时全部按 `paths`
+    /// 的先后列出。只为这几个路径打分，不遍历文件表。
+    pub fn search_among<'a>(
+        &mut self,
+        query: &str,
+        paths: impl Iterator<Item = &'a Path> + Clone,
+    ) -> Vec<usize> {
+        self.keep_opened(paths.clone());
+        let needle: Vec<char> = normalize(query).chars().collect();
+        let mut scratch = Scratch::default();
+        let mut scored: Vec<(u32, usize)> = paths
+            .filter_map(|path| self.position_of(path))
+            .filter_map(|index| match needle.is_empty() {
+                true => Some((0, index)),
+                false => score(&needle, self.file(index)?, &mut scratch).map(|s| (s, index)),
+            })
+            .collect();
+        // 稳定排序：同分时保持原来的先后。
+        scored.sort_by_key(|&(points, _)| std::cmp::Reverse(points));
+        scored.into_iter().map(|(_, index)| index).collect()
+    }
+
+    /// 把 `opened` 中在工作区里、文件表中没有的路径记为可查找的文件（排在文件表之后）。
+    fn keep_opened<'a>(&mut self, opened: impl Iterator<Item = &'a Path>) {
         let mut missing = std::mem::take(&mut self.opened);
         missing.clear();
         missing.extend(
@@ -524,7 +587,14 @@ impl FileIndex {
         missing.sort_unstable();
         missing.dedup();
         self.opened = missing;
-        self.search_files(query, self.quick_open_len())
+    }
+
+    /// 把工作区以外的文件 `path` 列为一项，返回它在快速打开结果中的下标；它不参与查找，
+    /// 下一次列出时换成新输入的。
+    pub fn outside(&mut self, path: PathBuf) -> usize {
+        let shown = path.to_string_lossy().replace('\\', "/");
+        self.outside = Some((shown, path));
+        self.quick_open_len()
     }
 
     /// 快速打开可匹配的文件总数，包括索引外的已访问文件。
@@ -593,13 +663,13 @@ impl FileIndex {
     /// 返回绝对路径在工作区文件表中的显示路径，附加目录带有各自的前缀。
     fn relative(&self, path: &Path) -> Option<String> {
         let inside = |(label, folder): &(String, PathBuf)| {
-            let relative = relative_path(path.strip_prefix(folder).ok()?)?;
+            let relative = relative_in(folder, path)?;
             Some(format!("{label}/{relative}"))
         };
         self.extra
             .iter()
             .find_map(inside)
-            .or_else(|| relative_path(path.strip_prefix(self.root.as_ref()?).ok()?))
+            .or_else(|| relative_in(self.root.as_ref()?, path))
     }
 
     /// 绝对路径 `path` 是否在后台文件表中：不在工作区里时为 `None`，在工作区里而未收录（被忽略、
@@ -607,6 +677,42 @@ impl FileIndex {
     pub fn indexed(&self, path: &Path) -> Option<bool> {
         let relative = self.relative(path)?;
         Some(self.files.position(&relative).is_some())
+    }
+
+    /// 返回名字中含有 `text`（小写，不区分大小写比较）的文件和目录的完整路径，至多 `limit` 个，按
+    /// 索引中的顺序。目录只来自索引中文件的路径。耗时与索引中的文件数成正比。
+    pub fn named(&self, text: &str, limit: usize) -> Vec<PathBuf> {
+        let Some(root) = &self.root else {
+            return Vec::new();
+        };
+        let matches = |name: &str| name.to_lowercase().contains(text);
+        let mut found = Vec::new();
+        // 同一目录中的文件在表中相邻，每个目录只比较一次。
+        let (mut last, mut seen) = ("", HashSet::new());
+        for i in 0..self.len() {
+            if found.len() >= limit {
+                break;
+            }
+            let Some(file) = self.file(i) else {
+                continue;
+            };
+            let dirs = &file.path[..file.path.len() - file.name.len()];
+            if dirs != last {
+                last = dirs;
+                for (end, _) in dirs.match_indices('/') {
+                    let dir = &dirs[..end];
+                    let name = dir.rsplit('/').next().unwrap_or(dir);
+                    if matches(name) && seen.insert(dir) {
+                        found.push(self.resolve(root, dir));
+                    }
+                }
+            }
+            if matches(file.name) {
+                found.push(self.resolve(root, file.path));
+            }
+        }
+        found.truncate(limit);
+        found
     }
 
     /// 返回工作区文件在快速打开结果中使用的下标。
@@ -625,23 +731,53 @@ impl FileIndex {
         if index < self.len() {
             return self.files.get(index);
         }
-        let path = self.opened.get(index - self.len())?.as_str();
+        let path = match self.opened.get(index - self.len()) {
+            Some(path) => path.as_str(),
+            None if index == self.quick_open_len() => self.outside.as_ref()?.0.as_str(),
+            None => return None,
+        };
         Some(IndexedFile {
             path,
             name: path.rsplit('/').next()?,
         })
     }
 
-    /// 返回文件表中第 `index` 个文件的绝对路径；越界或没有根目录时返回 `None`。
+    /// 返回快速打开结果中第 `index` 个文件的绝对路径；越界，或工作区里的文件而没有根目录时
+    /// 返回 `None`。
     pub fn absolute(&self, index: usize) -> Option<PathBuf> {
+        if index == self.quick_open_len() {
+            return self.outside.as_ref().map(|(_, path)| path.clone());
+        }
         let root = self.root.as_ref()?;
-        let file = self.file(index)?;
-        let native = |path: &str| path.replace('/', std::path::MAIN_SEPARATOR_STR);
+        Some(self.resolve(root, self.file(index)?.path))
+    }
+
+    /// 返回表中的相对路径 `path` 对应的完整路径：以附加目录的前缀开头时在那个目录中，否则在根目录
+    /// `root` 中。
+    fn resolve(&self, root: &Path, path: &str) -> PathBuf {
         let inside = |(label, folder): &(String, PathBuf)| {
-            let rest = file.path.strip_prefix(label.as_str())?.strip_prefix('/')?;
-            Some(folder.join(native(rest)))
+            let rest = path.strip_prefix(label.as_str())?.strip_prefix('/')?;
+            Some(absolute_in(folder, rest))
         };
-        Some((self.extra.iter().find_map(inside)).unwrap_or_else(|| root.join(native(file.path))))
+        (self.extra.iter().find_map(inside)).unwrap_or_else(|| absolute_in(root, path))
+    }
+}
+
+/// 返回 `path` 在目录 `dir` 下的相对路径（以 `/` 分隔）；不在其下、就是它自己或含非 UTF-8 的
+/// 部分时返回 `None`。远端的路径用远端主机上的名字，与远端列出的文件表一致。
+fn relative_in(dir: &Path, path: &Path) -> Option<String> {
+    match winc_backend::is_remote(dir) {
+        true => winc_backend::relative_lossy(path, dir).filter(|relative| !relative.is_empty()),
+        false => winc_search::slashed(path.strip_prefix(dir).ok()?),
+    }
+}
+
+/// 返回目录 `dir` 下的相对路径 `relative`（以 `/` 分隔）的完整路径；远端的名字在需要转义的系统
+/// 上转义后才成为路径的一段。
+fn absolute_in(dir: &Path, relative: &str) -> PathBuf {
+    match winc_backend::is_remote(dir) {
+        true => winc_backend::join(dir, relative),
+        false => dir.join(relative.replace('/', std::path::MAIN_SEPARATOR_STR)),
     }
 }
 

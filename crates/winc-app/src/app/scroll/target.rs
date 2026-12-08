@@ -16,8 +16,10 @@ pub(crate) enum ScrollTarget {
     Popup,
     /// 对话框打开时只滚动交互式变基的列表，下方的内容不滚动。
     Dialog,
-    /// 设置浮层的分组区；`false` 表示浮层打开而位置不在分组区上，不滚动。
-    Settings(bool),
+    /// 设置浮层的正文。
+    Settings,
+    /// 设置浮层的分类列表。
+    SettingsNav,
     /// 终端查找条；`true` 表示位于输入框上，文字过长时横向滚动输入框。
     TerminalFind(bool),
     /// `⌘P` 面板的列表。
@@ -28,6 +30,8 @@ pub(crate) enum ScrollTarget {
     CommitMessage,
     /// 提交视图的更改列表。
     Commit,
+    /// 提交视图中提交历史一组的各行。
+    CommitHistory,
     /// 文件视图底部的大纲列表。
     Outline,
     /// 任务视图的列表。
@@ -40,6 +44,8 @@ pub(crate) enum ScrollTarget {
     LogDetails,
     /// 日志左侧的分支面板。
     LogBranches,
+    /// Git 面板中日志的提交列表（面板模式）；编辑区模式下提交列表按编辑区的文档滚动。
+    GitPanel,
     /// 从日志打开的差异左侧的文件栏。
     LogFiles,
     /// 终端面板的标签条。
@@ -70,11 +76,13 @@ impl ScrollTarget {
             Self::Picker
                 | Self::Tabs
                 | Self::Commit
+                | Self::CommitHistory
                 | Self::Outline
                 | Self::Results
                 | Self::Tree
                 | Self::TerminalStrip
                 | Self::LogFiles
+                | Self::GitPanel
         )
     }
 }
@@ -93,7 +101,15 @@ impl App {
             return ScrollTarget::Popup;
         }
         if self.overlays.form_dialog.is_some() {
-            return ScrollTarget::Dialog;
+            return if self.picker_chooses_form_base() {
+                if l.picker.contains(x, y) {
+                    ScrollTarget::Picker
+                } else {
+                    ScrollTarget::Blocked
+                }
+            } else {
+                ScrollTarget::Dialog
+            };
         }
         let x = if self.in_merge_pane(x, y) {
             l.text.x
@@ -101,7 +117,14 @@ impl App {
             x
         };
         if self.settings.open {
-            return ScrollTarget::Settings(self.settings_layout().body.contains(x, y));
+            let layout = self.settings_layout();
+            return if layout.nav_body.contains(x, y) {
+                ScrollTarget::SettingsNav
+            } else if layout.body.contains(x, y) {
+                ScrollTarget::Settings
+            } else {
+                ScrollTarget::Blocked
+            };
         }
         if !self.overlays.picker.open
             && self
@@ -110,9 +133,26 @@ impl App {
         {
             return ScrollTarget::TerminalFind(self.field_at(x, y) == Some(Focus::TerminalFind));
         }
+        // Git 面板最大化时盖在侧栏、编辑区和终端上面：先于它们判断。
+        if self.in_git_panel(x, y) {
+            let parts = self.log_parts();
+            return if parts.details.contains(x, y) {
+                ScrollTarget::LogDetails
+            } else if parts.branches.contains(x, y) {
+                ScrollTarget::LogBranches
+            } else if parts.list.contains(x, y) {
+                ScrollTarget::GitPanel
+            } else {
+                ScrollTarget::Nothing
+            };
+        }
         let in_list =
             |app: &App| app.commit_parts().list.contains(x, y) || app.in_commit_overflow(x, y);
-        let terminal_header = l.terminal.y + crate::app::terminal::header_height(l.terminal);
+        // 分栏时按鼠标所在的那一栏的标签栏算。
+        let group = (self.terminal_group_at(x, y))
+            .and_then(|at| self.terminal_group_cards().get(at).copied())
+            .unwrap_or(l.terminal);
+        let terminal_header = group.y + crate::app::terminal::header_height(group);
         if self.overlays.picker.open && l.picker.contains(x, y) {
             ScrollTarget::Picker
         } else if l.tabs.contains(x, y) {
@@ -121,6 +161,10 @@ impl App {
             ScrollTarget::CommitMessage
         } else if self.commit_shown() && in_list(self) {
             ScrollTarget::Commit
+        } else if self.commit_shown()
+            && (self.history_rows_area()).is_some_and(|rows| rows.contains(x, y))
+        {
+            ScrollTarget::CommitHistory
         } else if self.outline_shown() && self.outline_list().contains(x, y) {
             ScrollTarget::Outline
         } else if self.tasks_shown() && l.sidebar.contains(x, y) {
@@ -136,10 +180,10 @@ impl App {
         } else if self
             .terminal_tab_list()
             .is_some_and(|list| list.contains(x, y))
-            || (l.terminal.contains(x, y) && y < terminal_header)
+            || (self.terminal_dock_at(x, y).is_some() && y < terminal_header)
         {
             ScrollTarget::TerminalStrip
-        } else if l.terminal.contains(x, y) {
+        } else if self.terminal_contains(x, y) {
             ScrollTarget::Terminal
         } else if self.preview.markdown.area.contains(x, y) {
             ScrollTarget::Markdown
@@ -175,6 +219,16 @@ impl App {
         (dx, dy): (f32, f32),
     ) {
         let (x, y) = origin;
+        // 滚在不在用的一栏上：把那一栏换进来滚，不改用它。
+        if matches!(target, ScrollTarget::Terminal | ScrollTarget::TerminalStrip)
+            && let Some(at) =
+                (self.terminal_group_at(x, y)).filter(|&at| at != self.terminal.group_at)
+        {
+            return self.with_terminal_group(at, |app| {
+                let target = app.scroll_target_at(x, y);
+                app.scroll_target_by(target, origin, shift, (dx, dy));
+            });
+        }
         // 补全列表浮在编辑区之上，滚轮落在列表上时滚动列表。
         if self.scroll_suggest(origin, dy) {
             return;
@@ -184,9 +238,7 @@ impl App {
         // 竖直滚动同样用于横向排列的标签栏、标签条和输入框。
         let along = if dx.abs() > dy.abs() { dx } else { dy };
         match target {
-            ScrollTarget::Blocked | ScrollTarget::Settings(false) | ScrollTarget::Nothing => {
-                return;
-            }
+            ScrollTarget::Blocked | ScrollTarget::Nothing => return,
             ScrollTarget::Popup => {
                 // 菜单按鼠标位置选择滚动的层级。
                 let mouse = std::mem::replace(&mut self.pointer.mouse, origin);
@@ -194,7 +246,8 @@ impl App {
                 self.pointer.mouse = mouse;
             }
             ScrollTarget::Dialog => self.rebase_wheel(dy),
-            ScrollTarget::Settings(true) => self.settings_scroll_by(dy),
+            ScrollTarget::Settings => self.settings_scroll_by(dy),
+            ScrollTarget::SettingsNav => self.settings_nav_scroll_by(dy),
             ScrollTarget::TerminalFind(on_field) => {
                 if let Some(find) = self.terminal.find.as_mut().filter(|_| on_field) {
                     find.field.wheel_scroll(-along);
@@ -237,8 +290,10 @@ impl App {
             ScrollTarget::Picture => self.scroll_picture_by(sx, sy),
             ScrollTarget::Table => self.scroll_table(sx, sy, origin),
             ScrollTarget::Editor(id) => self.scroll_editor_by_pixels(id, sx, sy),
+            ScrollTarget::GitPanel => self.scroll_panel_log(dy),
             ScrollTarget::Picker
             | ScrollTarget::Commit
+            | ScrollTarget::CommitHistory
             | ScrollTarget::Outline
             | ScrollTarget::Tasks
             | ScrollTarget::Results
@@ -278,12 +333,13 @@ impl App {
             ScrollTarget::Picker => Some(self.overlays.picker.scroll),
             ScrollTarget::Tabs => Some(self.tabs.scroll),
             ScrollTarget::Commit => Some(self.git.commit.scroll),
+            ScrollTarget::CommitHistory => Some(self.git.commit.history.scroll),
             ScrollTarget::Outline => Some(self.panels.outline.scroll),
             ScrollTarget::Tasks => Some(self.tasks.scroll),
             ScrollTarget::Results => Some(self.panels.global.scroll),
             ScrollTarget::Tree => Some(self.panels.tree.scroll),
             ScrollTarget::LogDetails => {
-                let view = self.editor.active().and_then(|d| d.log.as_deref());
+                let view = self.log_view();
                 view.map(|view| view.details_scroll)
             }
             ScrollTarget::LogBranches => Some(self.git.log.branches_scroll),
@@ -307,6 +363,7 @@ impl App {
             }
             ScrollTarget::Tabs => self.tabs.max_scroll(),
             ScrollTarget::Commit => self.commit_max_scroll(),
+            ScrollTarget::CommitHistory => self.history_max_scroll(),
             ScrollTarget::Outline => self.outline_max_scroll(),
             ScrollTarget::Tasks => self.task_max_scroll(),
             ScrollTarget::Results => self.results_max_scroll(),
@@ -344,12 +401,13 @@ impl App {
             ScrollTarget::Picker => self.overlays.picker.scroll = scroll,
             ScrollTarget::Tabs => self.tabs.scroll = scroll,
             ScrollTarget::Commit => self.git.commit.scroll = scroll,
+            ScrollTarget::CommitHistory => self.git.commit.history.scroll = scroll,
             ScrollTarget::Outline => self.panels.outline.scroll = scroll,
             ScrollTarget::Tasks => self.tasks.scroll = scroll,
             ScrollTarget::Results => self.panels.global.scroll = scroll,
             ScrollTarget::Tree => self.panels.tree.scroll = scroll,
             ScrollTarget::LogDetails => {
-                let view = self.editor.active_mut().and_then(|d| d.log.as_deref_mut());
+                let view = self.log_view_mut();
                 if let Some(view) = view {
                     view.details_scroll = scroll;
                 }

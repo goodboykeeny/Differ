@@ -272,11 +272,14 @@ pub fn cancel_restart() {
 }
 
 /// 事件循环结束、进程退出前调用：把准备好的更新交给 `platform::after_exit`。
-/// 该函数在要求过重新启动时于本进程结束后启动新版本。
-pub fn after_exit() {
-    if let Some(program) = work(|w| w.ready.take()) {
-        platform::after_exit(&program, RELAUNCH.load(Ordering::Relaxed));
-    }
+/// 该函数在要求过重新启动时于本进程结束后启动新版本；返回是否会启动新版本。
+pub fn after_exit() -> bool {
+    let Some(program) = work(|w| w.ready.take()) else {
+        return false;
+    };
+    let relaunch = RELAUNCH.load(Ordering::Relaxed);
+    platform::after_exit(&program, relaunch);
+    relaunch
 }
 
 /// 调用应用注册的回调，通知更新状态的变化。
@@ -525,6 +528,12 @@ fn newest_for_installer(xml: &str, arch: &str, installer: Option<&str>) -> Optio
 /// 判断 `version` 是否比 `current` 新，比较包含 `SemVer` 预发布优先级。
 pub fn newer(version: &str, current: &str) -> bool {
     winc_config::compare_versions(version, current).is_gt()
+}
+
+/// 是否由安装程序装在当前用户之下（NSIS 安装包）；MSI 装在全机之下，便携版没有安装。
+#[cfg(windows)]
+pub(crate) fn installed_per_user() -> bool {
+    matches!(installer::current_kind(), Some(installer::Kind::Nsis))
 }
 
 #[cfg(unix)]

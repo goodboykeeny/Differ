@@ -1,7 +1,8 @@
 //! 保存：把内容原子地写入文件，全部步骤在文件所在的机器上执行。
 //!
 //! 先写同目录下的临时文件，落盘后恢复原文件的权限和属组，再改名替换目标文件；断电或进程中止后
-//! 磁盘上是完整的旧文件或新文件。改名替换不可行或会改变文件属性时退回原地写入，见 [`save`]。
+//! 磁盘上是完整的旧文件或新文件。改名替换不可行、会改变文件属性或会移动桌面图标时退回原地写入，
+//! 见 [`save`]。
 
 #[cfg(test)]
 mod tests;
@@ -12,7 +13,7 @@ use std::io::{self, Write};
 use std::path::Path;
 
 use super::Metadata;
-use crate::local::{create_temporary, replace_file, sync_dir, sync_file};
+use crate::local::{create_temporary, is_desktop, replace_file, sync_dir, sync_file};
 use crate::{locate, remote};
 
 /// UTF-8 的字节序标记。
@@ -81,7 +82,8 @@ impl From<io::Error> for SaveError {
 /// 把 `write` 写出的内容保存到 `path`，返回写入后的文件信息。
 ///
 /// 文件所在的目录不存在时先创建。已有文件的权限和属组保留（macOS 上还有扩展属性和 ACL）；
-/// 新文件使用默认权限。写入失败时删除临时文件，目标文件不变。
+/// 新文件使用默认权限。写入失败时删除临时文件，目标文件不变。Windows 桌面上的已有文件在内容
+/// 全部在内存中时原地写入，图标保持原位。
 ///
 /// # Errors
 ///
@@ -98,6 +100,10 @@ pub fn save(
         let connection = remote::connection(&at.target)?;
         return connection.save(&at.path, options.bom, options.in_memory, write);
     }
+    // 符号链接写入其指向的文件，不替换链接本身。调用方已把能解析的路径换成了真实路径；到这里
+    // 仍是符号链接的，指向的文件尚不存在，在它指向的位置新建。
+    let linked = link_target(path);
+    let path = linked.as_deref().unwrap_or(path);
     let dir = path.parent().unwrap_or(Path::new("."));
     let name = path
         .file_name()
@@ -115,7 +121,8 @@ pub fn save(
         return Err(SaveError::ReadOnly);
     }
     let in_place = options.in_memory && existing.is_some();
-    if in_place && options.prefer_in_place {
+    // 桌面上图标的位置按目录项记录：改名替换删除原有的目录项，图标会移到第一个空位。
+    if in_place && (options.prefer_in_place || is_desktop(dir)) {
         return Ok(write_in_place(path, options.bom, write)?);
     }
     if existing.as_ref().is_some_and(rename_changes_identity) {
@@ -165,6 +172,28 @@ pub fn save(
         let _ = std::fs::remove_file(&tmp);
     }
     result.map_err(SaveError::Io)
+}
+
+/// 沿符号链接最多经过的层数（层）：与 Linux 解析路径时的上限（40）相同，超过时视为循环。
+const MAX_LINKS: usize = 40;
+
+/// `path` 是符号链接时，返回沿链接走到的第一个不是符号链接的路径（可以尚不存在）；`path`
+/// 不是符号链接、读不到链接或链接成环时返回 `None`。
+fn link_target(path: &Path) -> Option<std::path::PathBuf> {
+    let is_link = |path: &Path| std::fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink());
+    if !is_link(path) {
+        return None;
+    }
+    let mut at = path.to_path_buf();
+    for _ in 0..MAX_LINKS {
+        if !is_link(&at) {
+            return Some(at);
+        }
+        // 相对的目标相对于链接所在的目录。
+        let target = std::fs::read_link(&at).ok()?;
+        at = at.parent().unwrap_or(Path::new(".")).join(target);
+    }
+    None
 }
 
 /// 向 `file` 写入字节序标记（`bom` 为真时）和 `write` 写出的内容，同步到磁盘后返回该文件。

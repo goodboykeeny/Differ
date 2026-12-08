@@ -5,6 +5,7 @@ use std::time::{Duration, SystemTime};
 use winc_editor::Changes;
 
 use crate::app::workspace::watch::DiskBack;
+use crate::keymap::Action;
 
 use super::*;
 
@@ -22,12 +23,33 @@ fn changes(dir: &Path, paths: &[&str]) -> Changes {
         paths: paths.iter().map(|p| dir.join(p)).collect(),
         rescan: false,
         git: false,
+        repository: false,
     }
 }
 
 fn tree_names(app: &App) -> Vec<String> {
     let ws = app.editor.workspace.as_ref().unwrap();
     ws.rows().iter().map(|e| e.name.clone()).collect()
+}
+
+/// 「从磁盘重新加载」补上监视没有报告的变化：新建的文件出现在文件树中，外部改过的文档重新读取。
+#[test]
+fn reloading_from_disk_picks_up_changes_the_watcher_missed() {
+    let dir = sample_folder("watch-reload");
+    let dir = winc_config::files::canonicalize(&dir).unwrap();
+    let mut app = app_with(&dir, false);
+    app.open_path(&dir.join("short.rs"));
+    std::fs::write(dir.join("missed.rs"), "fn missed() {}\n").unwrap();
+    std::fs::write(dir.join("short.rs"), "fn changed() {}\n").unwrap();
+    touch_later(&dir.join("short.rs"));
+
+    app.run_action(Action::ReloadFromDisk);
+    assert!(tree_names(&app).contains(&"missed.rs".to_owned()));
+    let short = &app.editor.documents[app.editor.active.unwrap()];
+    assert_eq!(
+        short.text().rope().unwrap().to_string(),
+        "fn changed() {}\n"
+    );
 }
 
 #[test]
@@ -68,7 +90,7 @@ fn outside_changes_reach_the_tree_the_index_and_open_files() {
     assert!(!a.can_save_quietly());
     // 冲突的是当前文档：由冲突卡片提示，不另弹提示条。
     assert_eq!(app.active_conflict().as_deref(), Some("a.txt"));
-    assert!(app.notice.text.is_none(), "{:?}", app.notice.text);
+    assert!(app.notices.is_empty(), "{:?}", app.notices.text());
 
     // ⌘P 的文件表在后台更新：测试中没有事件循环，需要等待更新完成后手动取回。
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -155,6 +177,7 @@ fn search_results_follow_only_the_files_that_changed() {
         paths: Vec::new(),
         rescan: true,
         git: false,
+        repository: false,
     });
     finish_search(&mut app);
     assert!(files(&app).contains(&"new.rs".to_owned()));
@@ -267,7 +290,7 @@ fn conflicts_wait_for_the_user_to_pick_a_side() {
     assert_eq!(buttons.len(), 3);
     assert!(buttons.iter().all(|(b, _)| card.contains(b.x, b.y)));
     assert!(card.right() <= app.layout.editor.right());
-    let notice = app.notice.text.clone().unwrap_or_default();
+    let notice = app.notices.text().map(str::to_owned).unwrap_or_default();
     assert!(
         notice.contains("short.rs") && !notice.contains("a.txt"),
         "{notice}"
@@ -426,7 +449,7 @@ fn background_tree_scans_keep_only_the_latest_per_folder() {
             .iter()
             .map(|d| app.panels.tree.scans.tickets.issue(d.clone()))
             .collect();
-        (tickets, scan.run())
+        (tickets, scan.run(), None)
     };
 
     // 目录连续变化两次，先发出的扫描后到达：采用后发出的结果，后到达的旧内容不覆盖新内容。
@@ -476,4 +499,182 @@ fn large_files_save_in_the_background_and_skip_their_own_write() {
     app.disk.saves.running.remove(&id);
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 在 `dir` 中初始化仓库，成功时返回 `true`；本机无法运行 `git` 时跳过测试（CI 上必须能运行）。
+fn git_init(dir: &Path) -> bool {
+    let initialized = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .arg(dir)
+        .output()
+        .is_ok_and(|output| output.status.success());
+    if !initialized {
+        assert!(std::env::var_os("CI").is_none(), "CI 上必须能运行 git");
+        eprintln!("跳过：无法初始化 Git 测试仓库");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    initialized
+}
+
+/// 只初始化仓库，不依赖 shell 脚本或提交身份，Windows 上同样运行 Git 监视的回归测试。
+fn git_watch_app(name: &str) -> Option<(App, PathBuf)> {
+    let dir = sample_folder(name);
+    if !git_init(&dir) {
+        return None;
+    }
+    let mut app = app_with(&dir, false);
+    app.settings_toggle(Setting::GitModule);
+    assert!(app.git.status.is_some(), "{:?}", app.git.problem);
+    let root = app.editor.root().unwrap().to_path_buf();
+    Some((app, root))
+}
+
+/// 打开时还不是仓库的目录，开启 Git 模块后返回应用和打开的目录。
+fn plain_folder_app(name: &str) -> (App, PathBuf) {
+    let dir = sample_folder(name);
+    let mut app = app_with(&dir, false);
+    app.settings_toggle(Setting::GitModule);
+    let root = app.editor.root().unwrap().to_path_buf();
+    assert!(app.git.root.is_none());
+    assert!(!app.sidebar_views().contains(&SidebarView::Commit));
+    (app, root)
+}
+
+/// 只报告某个 `.git` 本身出现或消失的一批通知。
+fn git_changed() -> Changes {
+    Changes {
+        paths: Vec::new(),
+        rescan: false,
+        git: true,
+        repository: true,
+    }
+}
+
+/// 打开的目录在打开以后由其他程序初始化成仓库：目录监视报告 `.git` 的出现，提交视图随之出现，
+/// 不需要重新打开目录。
+#[test]
+fn a_repository_created_after_opening_makes_the_commit_view_available() {
+    let (mut app, root) = plain_folder_app("git-init-after-open");
+    if !git_init(&root) {
+        return;
+    }
+    // `git init` 在 `.git` 中写入的文件可能早于监视建立：通知里可靠的是 `.git` 本身。
+    app.apply_changes(git_changed());
+    app.poll_git();
+    assert_eq!(app.git.root.as_deref(), Some(root.as_path()));
+    assert!(app.sidebar_views().contains(&SidebarView::Commit));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 当前仓库的 `.git` 被其他程序删除后不再位于仓库中：提交视图消失，侧栏回到文件树。
+#[test]
+fn deleting_the_repository_removes_the_commit_view() {
+    let Some((mut app, root)) = git_watch_app("git-delete-repository") else {
+        return;
+    };
+    app.run_action(Action::ShowCommit);
+    assert_eq!(app.panels.sidebar.view, SidebarView::Commit);
+    std::fs::remove_dir_all(root.join(".git")).unwrap();
+    app.apply_changes(git_changed());
+    assert!(app.git.root.is_none());
+    assert!(app.git.repositories.is_empty());
+    assert!(!app.sidebar_views().contains(&SidebarView::Commit));
+    assert_eq!(app.panels.sidebar.view, SidebarView::Files);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 没收到任何目录通知时，当前 Git 视图仍会在补查后显示磁盘上的新文件。
+#[test]
+fn git_status_rechecks_recover_missed_notifications() {
+    let Some((mut app, root)) = git_watch_app("git-missed-notification") else {
+        return;
+    };
+    app.run_action(Action::ShowCommit);
+    app.window.focused = true;
+    let now = std::time::Instant::now();
+    let due = app.git_status_tick(now).unwrap();
+    let generation = app.git.generation;
+    let path = root.join("missed.txt");
+    std::fs::write(&path, "written by an external tool\n").unwrap();
+    app.git_status_tick(now);
+    assert_eq!(app.git.generation, generation);
+    app.git_status_tick(due);
+    assert!(app.git.generation > generation);
+    assert!(
+        app.git
+            .status
+            .as_ref()
+            .unwrap()
+            .entries
+            .iter()
+            .any(|e| e.path == path)
+    );
+
+    // 隐藏 Git 视图、失去焦点或窗口不可见时不持续启动状态查询。
+    app.set_sidebar_view(SidebarView::Files);
+    assert!(app.git_status_tick(now).is_none());
+    app.set_sidebar_view(SidebarView::Commit);
+    app.window.focused = false;
+    assert!(app.git_status_tick(now).is_none());
+    app.window.focused = true;
+    app.window.occluded = true;
+    assert!(app.git_status_tick(now).is_none());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 本地系统监视正常时，窗口回焦只补查一次工作区状态；Git 视图开着时不再定时运行 `git`。
+#[test]
+fn focus_rechecks_git_with_a_live_local_watcher() {
+    let Some((mut app, root)) = git_watch_app("git-focus-recheck") else {
+        return;
+    };
+    let watcher = winc_editor::Watcher::start(&root, || {}).unwrap();
+    assert!(watcher.reliable());
+    app.disk.watcher = Some(watcher);
+    let path = root.join("missed.txt");
+    std::fs::write(&path, "written while unfocused\n").unwrap();
+    app.check_disk();
+    assert!(
+        app.git
+            .status
+            .as_ref()
+            .unwrap()
+            .entries
+            .iter()
+            .any(|e| e.path == path)
+    );
+    assert!(app.git_watched());
+    app.run_action(Action::ShowCommit);
+    app.window.focused = true;
+    assert!(app.git_status_tick(std::time::Instant::now()).is_none());
+    drop(app);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 输入名字期间外部删除条目：输入行随目标目录移动，目标没了时关闭，绘制不越界（#1345）。
+#[test]
+fn the_name_input_follows_its_target_through_outside_deletions() {
+    // 只有两个空目录：删掉第一个后行数少于输入行原来的行号。
+    let dir = sample_folder("watch-name-input").join("two");
+    for name in ["_a", "_b"] {
+        std::fs::create_dir_all(dir.join(name)).unwrap();
+    }
+    let dir = winc_config::files::canonicalize(&dir).unwrap();
+    let mut app = app_with(&dir, false);
+    let ws = app.editor.workspace.as_mut().unwrap();
+    let target = ws.row_of(&dir.join("_b")).unwrap();
+    ws.select(Some(target));
+    app.start_new_entry(false);
+    paint(&mut app);
+
+    std::fs::remove_dir_all(dir.join("_a")).unwrap();
+    app.apply_changes(changes(&dir, &["_a"]));
+    paint(&mut app);
+    assert!(app.panels.name_input.is_some());
+
+    std::fs::remove_dir_all(dir.join("_b")).unwrap();
+    app.apply_changes(changes(&dir, &["_b"]));
+    paint(&mut app);
+    assert!(app.panels.name_input.is_none());
+    assert_eq!(app.focus, Focus::Tree);
 }
