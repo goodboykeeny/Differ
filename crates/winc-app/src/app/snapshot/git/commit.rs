@@ -9,6 +9,7 @@ use crate::app::git::commit::COMMITTED_SHOWN;
 
 mod checks;
 mod compose;
+mod lists;
 mod names;
 mod others;
 mod staging;
@@ -86,6 +87,8 @@ fn right_clicking_a_changed_file_offers_diff_open_and_rollback() {
         [
             MenuCommand::GitShowDiff,
             MenuCommand::GitOpenFile,
+            MenuCommand::CommitMoveToList(None),
+            MenuCommand::CommitNewList,
             MenuCommand::GitRollbackFile,
             MenuCommand::GitStashFiles,
             MenuCommand::RevealInTree,
@@ -406,7 +409,7 @@ fn the_commit_more_menu_greys_out_what_does_not_apply() {
         })
     };
     // 先清空勾选：列表初始全部展开，且没有任何文件被勾选。
-    for group in CommitGroup::ALL {
+    for group in CommitGroup::all() {
         for _ in 0..3 {
             let status = app.git.status.clone().unwrap();
             if app.git.commit.group_state(&status, group).is_none() {

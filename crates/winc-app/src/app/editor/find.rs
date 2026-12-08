@@ -613,6 +613,14 @@ impl App {
             PromptKind::StashFiles(paths) => self.git_stash_files(&input, paths),
             PromptKind::NewTag { at } => self.git_new_tag(&input, at),
             PromptKind::RenameBranch { old } => self.git_rename_branch(old, &input),
+            PromptKind::NewChangeList { repo, paths } => {
+                self.focus = Focus::CommitList;
+                self.new_change_list(repo, &input, paths);
+            }
+            PromptKind::RenameChangeList { repo, old } => {
+                self.focus = Focus::CommitList;
+                self.rename_change_list(repo, &old, &input);
+            }
             PromptKind::VimSearch { .. } | PromptKind::VimCommand => {
                 self.vim_prompt_submit(&input);
             }

@@ -119,6 +119,10 @@ impl App {
                 }
             }
             MenuCommand::StatusPlace(i) => self.location_menu_label(i),
+            MenuCommand::CommitMoveToList(Some(i)) => {
+                let list = self.git.commit.lists().get(usize::from(i));
+                MenuLabel::plain(list.map_or("", |l| l.name.as_str()))
+            }
             MenuCommand::CommitMessage(_) | MenuCommand::CommitCoAuthor(_) => self
                 .compose_menu_label(command)
                 .unwrap_or_else(|| MenuLabel::plain("")),

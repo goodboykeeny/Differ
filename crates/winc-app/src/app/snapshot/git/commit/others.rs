@@ -601,3 +601,21 @@ fn switching_from_a_scrolled_list_keeps_the_clicked_row_in_place() {
 
     let _ = std::fs::remove_dir_all(a.parent().unwrap());
 }
+
+#[test]
+fn a_clean_current_repository_keeps_its_header_above_its_change_lists() {
+    let Some((mut app, a, b)) = two_repositories("git-change-lists-clean-header", false) else {
+        return;
+    };
+    let current = app.git.root.clone().unwrap();
+    assert!(current == a || current == b);
+    app.run_action(Action::ShowCommit);
+    app.new_change_list(current.clone(), "local", Vec::new());
+    git_in(&current, &["add", "-A"]);
+    git_in(&current, &["commit", "-q", "-m", "all"]);
+    app.git_refresh();
+    assert!(app.git.status.as_ref().unwrap().entries.is_empty());
+    // 另一个仓库有更改，「没有更改的仓库」收着：当前仓库仍排在有更改的仓库里，标题行在列表上面。
+    assert_eq!(app.commit_other_rows().first(), Some(&OtherRow::Current));
+    let _ = std::fs::remove_dir_all(a.parent().unwrap());
+}

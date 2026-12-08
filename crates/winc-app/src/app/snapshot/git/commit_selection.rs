@@ -94,6 +94,8 @@ fn command_and_shift_clicks_select_several_changes_for_one_check_and_rollback() 
             MenuCommand::GitOpenFile,
             MenuCommand::CommitCheck(true),
             MenuCommand::CommitCheck(false),
+            MenuCommand::CommitMoveToList(None),
+            MenuCommand::CommitNewList,
             MenuCommand::GitRollbackFile,
             MenuCommand::GitStashFiles,
             MenuCommand::CopyPath,

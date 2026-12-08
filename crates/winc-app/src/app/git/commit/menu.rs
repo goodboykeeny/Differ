@@ -20,12 +20,8 @@ impl App {
         // 没有文件的组不显示，不算在内。
         let shown = || {
             let status = self.git.status.as_ref();
-            CommitGroup::ALL.into_iter().filter(move |group| {
-                status.is_some_and(|s| {
-                    s.entries
-                        .iter()
-                        .any(|e| group.holds(e, self.git.commit.staging()))
-                })
+            CommitGroup::all().filter(move |group| {
+                status.is_some_and(|s| s.entries.iter().any(|e| self.git.commit.holds(*group, e)))
             })
         };
         let all_collapsed = shown().all(|group| self.git.commit.group_collapsed(group));
@@ -344,6 +340,8 @@ impl App {
                 MenuCommand::GitRollbackFile => self.confirm_rollback(paths),
                 MenuCommand::GitStashFiles => self.ask_stash_files(paths),
                 MenuCommand::CommitCheck(on) => self.set_commit_checked(&paths, on),
+                MenuCommand::CommitMoveToList(list) => self.move_to_change_list(&paths, list),
+                MenuCommand::CommitNewList => self.ask_new_change_list(paths),
                 MenuCommand::CopyPath => self.copy_paths(&paths, false),
                 MenuCommand::CopyRelativePath => self.copy_paths(&paths, true),
                 _ => {}
@@ -361,6 +359,8 @@ impl App {
             MenuCommand::GitRollbackFile => self.confirm_rollback(vec![path]),
             MenuCommand::GitStashFiles => self.ask_stash_files(vec![path]),
             MenuCommand::CommitCheck(on) => self.set_commit_checked(&[path], on),
+            MenuCommand::CommitMoveToList(list) => self.move_to_change_list(&[path], list),
+            MenuCommand::CommitNewList => self.ask_new_change_list(vec![path]),
             MenuCommand::GitIgnore(kind) => self.git_ignore(&path, kind),
             MenuCommand::CopyPath | MenuCommand::CopyRelativePath => {
                 self.copy_path(&path, command == MenuCommand::CopyRelativePath);
