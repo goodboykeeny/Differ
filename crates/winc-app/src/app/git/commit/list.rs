@@ -383,10 +383,9 @@ impl App {
         // 目录排在其子目录之前，因此最后一个包含该文件的行即最内层。
         rows.iter().rposition(|row| match row {
             CommitRow::File { index: i, .. } => *i == index,
-            CommitRow::Group(group) => group.holds(entry, self.git.commit.staging()),
+            CommitRow::Group(group) => self.git.commit.holds(*group, entry),
             CommitRow::Dir { group, dir, .. } => {
-                group.holds(entry, self.git.commit.staging())
-                    && entry.path.starts_with(root.join(dir))
+                self.git.commit.holds(*group, entry) && entry.path.starts_with(root.join(dir))
             }
         })
     }

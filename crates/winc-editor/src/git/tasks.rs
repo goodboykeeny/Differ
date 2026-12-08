@@ -228,6 +228,69 @@ impl Git {
         })
     }
 
+    /// 返回工作树 `root` 里 `files` 相对 `base` 的补丁（`git diff` 的格式），可以用 `git apply`
+    /// 应用到别的工作树。
+    ///
+    /// `files` 是 [`Git::task_changes`] 列出的文件；`whole` 表示它们是该范围内的全部改动，
+    /// 这时已跟踪的文件不逐个列路径。未跟踪的文件按新增写进补丁。二进制文件的内容也在补丁里。
+    ///
+    /// # Errors
+    ///
+    /// `git` 运行失败、文件不在 `root` 之下时返回原因。
+    pub fn task_patch(
+        &self,
+        root: &Path,
+        base: Option<&str>,
+        files: &[CommitFile],
+        whole: bool,
+        cancel: &Cancel,
+    ) -> Result<Vec<u8>, String> {
+        // 用户配置里的外部差异工具、前缀写法会让补丁不能应用：都按默认的来。
+        let plain = [
+            "--binary",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+        ];
+        let tracked = |f: &&CommitFile| f.change != Change::Untracked;
+        let mut patch = Vec::new();
+        if let Some(base) = base.filter(|_| files.iter().any(|f| tracked(&f))) {
+            let mut command = self.command(root);
+            // 路径按字面比较：文件名里的 `*`、`[` 不当通配符。
+            command.env("GIT_LITERAL_PATHSPECS", "1");
+            command.args(["diff", "-M"]).args(plain);
+            command.arg("--end-of-options").arg(base).arg("--");
+            if !whole {
+                for file in files.iter().filter(tracked) {
+                    // 改名的文件要带上原来的路径，否则补丁里是一个新增的文件。
+                    for path in file.from.iter().chain([&file.path]) {
+                        command.arg(slash_path(root, path)?);
+                    }
+                }
+            }
+            patch = self.run(&mut command, STATUS_TIMEOUT, cancel)?;
+        }
+        for file in files.iter().filter(|f| !tracked(f)) {
+            let relative = slash_path(root, &file.path)?;
+            let mut command = self.command(root);
+            command.args(["diff", "--no-index"]).args(plain);
+            command.args(["--", "/dev/null"]).arg(relative);
+            command.stderr(Stdio::piped());
+            // `--no-index` 在两边不同时以 1 退出，这是正常的结果。
+            match process::run(&mut command, Vec::new(), STATUS_TIMEOUT, cancel) {
+                Ok(output) if matches!(output.status.code(), Some(0 | 1)) => {
+                    patch.extend_from_slice(&output.stdout);
+                }
+                Ok(output) => return Err(failure(&output.stderr)),
+                Err(e) => return Err(describe(&e)),
+            }
+        }
+        // 按 `git` 给的字节返回：不是 UTF-8 的文件内容换成 U+FFFD 以后补丁就应用不上了。
+        Ok(patch)
+    }
+
     /// 返回 `HEAD` 与任务分支的来源的合并基：来源分支的名字和合并基的提交号。
     ///
     /// 来源依次是：建任务分支时的起点分支、与任务分支不同名的上游分支、最近的基线分支。

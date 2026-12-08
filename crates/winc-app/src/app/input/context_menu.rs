@@ -420,6 +420,10 @@ pub enum MenuCommand {
     LogCopyMessage,
     /// 日志里的提交：复制它的补丁（`git format-patch`）。
     LogCopyPatch,
+    /// 任务视图里的项目或文件：把它的改动复制成补丁（`git diff` 的格式）。
+    TaskCopyPatch,
+    /// 任务视图里的项目或文件：把它的改动存成补丁文件。
+    TaskSavePatch,
     /// 日志里改动的一个文件：把它在这个提交里的版本和工作区里的版本并排比较。
     LogCompareWithLocal,
     /// 日志：转到提交号、分支或标签。
@@ -453,6 +457,14 @@ pub enum MenuCommand {
     /// 提交视图：显示暂存区，列表分出「已暂存的更改」一组（开着时打勾）。
     CommitStagingArea,
     /// 提交视图的「⋯」：展开所有组和目录。
+    /// 把文件移到第几个自定义更改列表；`None` 是移回默认的「更改」。
+    CommitMoveToList(Option<u8>),
+    /// 新建更改列表并把文件移进去。
+    CommitNewList,
+    /// 重命名这个自定义更改列表。
+    CommitRenameList,
+    /// 删除这个自定义更改列表，里面的文件回到「更改」。
+    CommitDeleteList,
     CommitExpandAll,
     /// 提交视图的「⋯」：收起所有组。
     CommitCollapseAll,
@@ -660,6 +672,8 @@ impl MenuCommand {
             MenuCommand::LogCompareRevision => t!("menu-log-compare-revision"),
             MenuCommand::LogCopyMessage => t!("menu-log-copy-message"),
             MenuCommand::LogCopyPatch => t!("menu-log-copy-patch"),
+            MenuCommand::TaskCopyPatch => t!("menu-task-copy-patch"),
+            MenuCommand::TaskSavePatch => t!("menu-task-save-patch"),
             MenuCommand::LogCompareWithLocal => t!("menu-log-compare-with-local"),
             MenuCommand::ToggleBlame => t!("menu-git-blame"),
             MenuCommand::GitStash => t!("menu-git-stash"),
@@ -677,6 +691,11 @@ impl MenuCommand {
             },
             MenuCommand::CommitAllRepositories => t!("menu-commit-all-repositories"),
             MenuCommand::CommitStagingArea => t!("menu-commit-staging-area"),
+            MenuCommand::CommitMoveToList(None) => t!("git-commit-group-changes"),
+            MenuCommand::CommitMoveToList(Some(_)) => "",
+            MenuCommand::CommitNewList => t!("menu-commit-new-list"),
+            MenuCommand::CommitRenameList => t!("menu-commit-rename-list"),
+            MenuCommand::CommitDeleteList => t!("menu-commit-delete-list"),
             MenuCommand::CommitExpandAll => t!("menu-commit-expand-all"),
             MenuCommand::CommitCollapseAll => t!("menu-commit-collapse-all"),
             MenuCommand::GitShowOutput => t!("menu-git-show-output"),
@@ -1016,6 +1035,8 @@ pub enum MenuTarget {
     TerminalShells,
     /// 提交视图改动列表里的一个文件。
     CommitFile(PathBuf),
+    /// 提交视图改动列表里一个自定义更改列表的标题行。
+    CommitList(u8),
     /// 新建工作树对话框的「基于」。
     FormBase,
     /// 推送对话框的远程。
@@ -1040,6 +1061,8 @@ pub enum MenuTarget {
     LogCommit(String),
     /// 日志详情（或比较）里改动的一个文件：文件列表里的下标和文件的路径。
     LogFile(usize, PathBuf),
+    /// 任务视图里一个项目（工作树的目录）的改动；带文件时只是其中的一个文件。
+    TaskChanges(PathBuf, Option<PathBuf>),
     /// 终端标签栏上的一个标签（编号）。
     TerminalTab(u16),
     /// 终端面板里正在看的标签，以及右键点着的命令块（编号；没点在运行过的块上时为 `None`）。

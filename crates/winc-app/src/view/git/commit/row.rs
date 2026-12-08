@@ -183,7 +183,7 @@ fn draw_group_row(
         app,
         app.fonts.ui_small,
         (group_check + ICON, band),
-        group.title(),
+        app.git.commit.group_title(group),
         p.text_muted,
         list,
     );

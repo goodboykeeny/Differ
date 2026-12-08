@@ -130,9 +130,10 @@ impl App {
         rows
     }
 
-    /// 当前仓库是否有更改。
+    /// 当前仓库是否有更改；列着自定义的更改列表（哪怕是空的）时也算，仓库的标题行留在它们上面。
     fn current_changed(&self) -> bool {
         (self.git.status.as_ref()).is_some_and(|status| !status.entries.is_empty())
+            || (self.git.status.is_some() && self.git.commit.lists_shown())
     }
 
     /// 「没有更改的仓库」一组是否展开：没有选过时，只在所有仓库都没有更改时展开。

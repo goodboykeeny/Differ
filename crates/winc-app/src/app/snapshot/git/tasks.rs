@@ -124,6 +124,41 @@ fn a_task_lists_every_project_and_steps_across_them() {
     assert_eq!(app.tasks.current, Some((1, 0)));
     assert_eq!(app.editor.documents.len(), 1);
 
+    // 右键项目行：复制整个项目的补丁，已提交的修改和未跟踪的新文件都在里面。
+    paint(&mut app);
+    let tree = app.tasks.changes[0].root.clone();
+    let at = |app: &App, target: TaskTarget| {
+        let rect = app.hits.tasks.iter().find(|(_, t)| *t == target).unwrap().0;
+        (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0)
+    };
+    let (x, y) = at(&app, TaskTarget::Project(0));
+    app.context_click(x, y);
+    let menu = app.overlays.context_menu.as_ref().unwrap();
+    assert_eq!(menu.target, MenuTarget::TaskChanges(tree.clone(), None));
+    app.run_menu_command(MenuCommand::TaskCopyPatch);
+    app.poll_tasks();
+    let patch = app.clipboard.copied.clone().unwrap_or_default();
+    assert!(patch.contains("-one\n+two\n"), "{patch}");
+    assert!(patch.contains("+++ b/new.txt"), "{patch}");
+
+    // 右键文件行：只有这个文件；保存补丁在选了位置以后写进文件，取消时不写。
+    let (x, y) = at(&app, TaskTarget::File(0, 0));
+    app.context_click(x, y);
+    app.run_menu_command(MenuCommand::TaskCopyPatch);
+    app.poll_tasks();
+    let one = app.clipboard.copied.clone().unwrap_or_default();
+    assert!(one.contains("a/a.txt") && !one.contains("new.txt"), "{one}");
+    let saved = dir.join("saved.patch");
+    let pick = || Pick::SavePatch {
+        name: String::new(),
+        patch: one.clone().into_bytes(),
+    };
+    app.on_picked(pick(), None);
+    assert!(!saved.exists());
+    app.on_picked(pick(), Some(saved.clone()));
+    assert_eq!(std::fs::read_to_string(&saved).unwrap(), one);
+    std::fs::remove_file(&saved).unwrap();
+
     // 只看未提交的改动：每个项目只剩没有提交的新文件，仍在同一个标签里。
     app.press_task(TaskTarget::Range(TaskRange::Uncommitted));
     let new = vec!["new.txt".to_owned()];

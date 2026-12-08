@@ -161,8 +161,8 @@ impl App {
                     return;
                 };
                 let on = self.git.commit.group_state(status, group) != Some(true);
-                let staging = self.git.commit.staging();
-                let held = status.entries.iter().filter(|e| group.holds(e, staging));
+                let commit = &self.git.commit;
+                let held = status.entries.iter().filter(|e| commit.holds(group, e));
                 let paths: Vec<PathBuf> = held.map(|e| e.path.clone()).collect();
                 self.set_commit_checked(&paths, on);
             }

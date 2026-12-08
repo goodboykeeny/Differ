@@ -38,6 +38,17 @@ impl State {
     }
 }
 
+/// 提交视图里用户自定义的一个更改列表：名称和归入其中的文件。
+///
+/// 文件没有改动时仍然留在列表里，下次改动时还显示在这个列表下。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ChangeList {
+    /// 列表的名称，同一仓库里不重复。
+    pub name: String,
+    /// 归入这个列表的文件（绝对路径）。
+    pub files: Vec<PathBuf>,
+}
+
 /// 由程序维护的运行状态：最近目录、各目录的现场和项目工具选择。
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct State {
@@ -87,6 +98,10 @@ pub struct State {
     ///
     /// 在提交按钮的菜单中逐个仓库打开；所有窗口共用，下次启动沿用。
     pub sign_off_repos: Vec<PathBuf>,
+    /// 各仓库提交视图里自定义的更改列表：（仓库的根目录，它的各个列表）。
+    ///
+    /// 没有列表的仓库不记；所有窗口共用，下次启动沿用。
+    pub change_lists: Vec<(PathBuf, Vec<ChangeList>)>,
     /// PDF 预览是否隐藏页面缩略图栏；默认显示。所有窗口共用，下次启动沿用。
     pub pdf_thumbnails_hidden: bool,
     /// Markdown 预览左侧的标题列表是否钉住、一直展开；默认只在鼠标停留时展开。所有窗口共用，
@@ -598,6 +613,7 @@ impl State {
                 state.others.push(path);
             }
         }
+        state.change_lists = change_lists(root.get("changeLists"));
         for path in paths(root.get("signOffRepos")) {
             if !state.sign_off_repos.contains(&path) {
                 state.sign_off_repos.push(path);
@@ -688,6 +704,9 @@ impl State {
                 "signOffRepos",
                 Json::Array(self.sign_off_repos.iter().map(path).collect()),
             ));
+        }
+        if !self.change_lists.is_empty() {
+            fields.push(("changeLists", change_lists_json(&self.change_lists)));
         }
         if let Some(all) = self.commit_all_repositories {
             fields.push(("commitAllRepositories", Json::Bool(all)));
@@ -1285,6 +1304,50 @@ fn window_json(frame: &WindowFrame) -> Json {
         window.push(("y", Json::Number(y)));
     }
     Json::object(window)
+}
+
+/// 读出 `changeLists`：格式不对的仓库和列表略过，没有列表的仓库不保留。
+fn change_lists(json: Option<&Json>) -> Vec<(PathBuf, Vec<ChangeList>)> {
+    let text = |item: &Json, key: &str| {
+        let text = item.as_object()?.get(key)?.as_str()?;
+        (!text.is_empty()).then(|| text.to_owned())
+    };
+    let list = |item: &Json| {
+        let files = item.as_object()?.get("files").and_then(Json::as_array);
+        let files = files.unwrap_or_default().iter();
+        Some(ChangeList {
+            name: text(item, "name")?,
+            files: (files.filter_map(Json::as_str).filter(|p| !p.is_empty()))
+                .map(PathBuf::from)
+                .collect(),
+        })
+    };
+    let repos = json.and_then(Json::as_array).unwrap_or_default();
+    (repos.iter())
+        .filter_map(|repo| {
+            let lists = repo.as_object()?.get("lists")?.as_array()?;
+            let lists: Vec<ChangeList> = lists.iter().filter_map(list).collect();
+            let root = PathBuf::from(text(repo, "repo")?);
+            (!lists.is_empty()).then_some((root, lists))
+        })
+        .collect()
+}
+
+fn change_lists_json(repos: &[(PathBuf, Vec<ChangeList>)]) -> Json {
+    let path = |p: &PathBuf| Json::String(p.to_string_lossy().into_owned());
+    let list = |list: &ChangeList| {
+        Json::object(vec![
+            ("name", Json::String(list.name.clone())),
+            ("files", Json::Array(list.files.iter().map(path).collect())),
+        ])
+    };
+    let repo = |(repo, lists): &(PathBuf, Vec<ChangeList>)| {
+        Json::object(vec![
+            ("repo", path(repo)),
+            ("lists", Json::Array(lists.iter().map(list).collect())),
+        ])
+    };
+    Json::Array(repos.iter().map(repo).collect())
 }
 
 /// 从 `state.json` 的 `window` 一节读出窗口的大小和位置；缺项或者数值不合理时为 `None`。

@@ -15,6 +15,7 @@ pub(crate) use actions::{PUSH_PREVIEW, PushIntent, SyncState};
 pub(crate) use compose::{AUTHOR_COMMITS, OWN_MESSAGES};
 pub use ignore::IgnoreKind;
 mod list;
+mod lists;
 mod stash;
 use stash::STASH_GAP;
 pub(crate) use stash::{StashLine, StashView};
@@ -184,39 +185,58 @@ pub enum CommitGroup {
     Untracked,
     /// 暂存区中有内容的文件；只在暂存区视图中有。只暂存了一部分的文件同时列在「更改」一组。
     Staged,
+    /// 用户自定义的更改列表（[`CommitState::lists`] 的下标）：从「更改」里移进来的文件，只在
+    /// 勾选式下有。
+    List(u8),
 }
 
 impl CommitGroup {
-    /// 各组在列表中自上而下的顺序。
-    pub const ALL: [CommitGroup; CommitGroup::COUNT] = [
-        CommitGroup::Conflicts,
-        CommitGroup::Staged,
-        CommitGroup::Changes,
-        CommitGroup::Untracked,
-    ];
+    /// 自定义的更改列表最多这么多个。
+    pub const MAX_LISTS: usize = 16;
     /// 组的个数。
-    pub const COUNT: usize = 4;
+    pub const COUNT: usize = 4 + CommitGroup::MAX_LISTS;
+
+    /// 各组在列表中自上而下的顺序：自定义的更改列表排在「更改」之后。
+    pub fn all() -> impl Iterator<Item = CommitGroup> {
+        let lists = (0..CommitGroup::MAX_LISTS).map(|i| CommitGroup::List(i as u8));
+        [
+            CommitGroup::Conflicts,
+            CommitGroup::Staged,
+            CommitGroup::Changes,
+        ]
+        .into_iter()
+        .chain(lists)
+        .chain([CommitGroup::Untracked])
+    }
 }
 
 impl CommitGroup {
-    /// 组的标题。
-    pub fn title(self) -> &'static str {
+    /// 固定的几组的标题；自定义的更改列表的名称见 [`CommitState::group_title`]。
+    fn title(self) -> &'static str {
         match self {
             CommitGroup::Changes => t!("git-commit-group-changes"),
             CommitGroup::Conflicts => t!("git-commit-group-conflicts"),
             CommitGroup::Untracked => t!("git-commit-group-untracked"),
             CommitGroup::Staged => t!("git-commit-group-staged"),
+            CommitGroup::List(_) => "",
         }
     }
 
     fn index(self) -> usize {
-        self as usize
+        match self {
+            CommitGroup::Changes => 0,
+            CommitGroup::Conflicts => 1,
+            CommitGroup::Untracked => 2,
+            CommitGroup::Staged => 3,
+            CommitGroup::List(i) => 4 + usize::from(i),
+        }
     }
 
-    /// `entry` 是否属于这一组；`staging` 表示是否在暂存区视图中。
+    /// 不计自定义的更改列表时 `entry` 是否属于这一组；`staging` 表示是否在暂存区视图中。
     ///
     /// 暂存区视图中「更改」一组只含有未暂存改动的文件，全部暂存的文件只在「已暂存的更改」中；
-    /// 勾选式下没有「已暂存的更改」，已跟踪文件的改动都在「更改」中。
+    /// 勾选式下没有「已暂存的更改」，已跟踪文件的改动都在「更改」中。当前仓库的列表里还要
+    /// 分出自定义的更改列表，见 [`CommitState::holds`]。
     pub fn holds(self, entry: &Entry, staging: bool) -> bool {
         let plain = !entry.conflicted();
         match self {
@@ -227,6 +247,7 @@ impl CommitGroup {
             }
             CommitGroup::Changes => plain && !entry.untracked(),
             CommitGroup::Untracked => plain && entry.untracked(),
+            CommitGroup::List(_) => false,
         }
     }
 }
@@ -819,6 +840,8 @@ pub(crate) struct CommitState {
     index_version: u64,
     /// 这次合并（拣选、还原）的提交信息草稿已经填进去过了：用户清空以后不再填。
     pub(super) prefilled: bool,
+    /// 当前仓库自定义的更改列表，记在状态文件里（见 [`App::sync_change_lists`]）。
+    lists: Vec<winc_config::ChangeList>,
     /// 收起的组（下标是 `CommitGroup as usize`）。
     collapsed: [bool; CommitGroup::COUNT],
     /// 平铺显示（不按目录排成树）：每个文件一行，名字后面淡色写所在目录。默认平铺；用标题行的
@@ -975,6 +998,7 @@ impl Default for CommitState {
             index: HashMap::new(),
             index_version: 0,
             prefilled: false,
+            lists: Vec::new(),
             collapsed: [false; CommitGroup::COUNT],
             flat: true,
             sort: CommitSort::Path,
