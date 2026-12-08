@@ -209,15 +209,21 @@ impl App {
         if !doc.shows_text() || doc.is_large() {
             return None;
         }
-        // 文件所在的仓库：打开的目录里有几个仓库时不一定是当前仓库，取包含它的最里层那个。
+        self.repository_of(doc.path.as_deref()?)
+    }
+
+    /// 文件 `path` 所在的仓库和它在其中的路径；不在任何一个仓库里时返回 `None`。
+    ///
+    /// 打开的目录里有几个仓库时不一定是当前仓库，取包含它的最里层那个；路径可能经过符号链接
+    /// （macOS 的 `/var` 就是 `/private/var`），按原样找不到时按真实路径再找一次。
+    pub(in crate::app) fn repository_of(&self, path: &Path) -> Option<(PathBuf, PathBuf)> {
         let owner = |path: &Path| {
             let repos = self.git.repositories.iter().chain(&self.git.root);
             let inside = repos.filter(|r| path.starts_with(r));
             inside.max_by_key(|r| r.as_os_str().len()).cloned()
         };
-        let path = doc.path.clone()?;
-        if let Some(root) = owner(&path) {
-            return Some((root, path));
+        if let Some(root) = owner(path) {
+            return Some((root, path.to_path_buf()));
         }
         let path = winc_config::files::canonicalize(path).ok()?;
         Some((owner(&path)?, path))
