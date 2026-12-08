@@ -601,3 +601,32 @@ fn switching_from_a_scrolled_list_keeps_the_clicked_row_in_place() {
 
     let _ = std::fs::remove_dir_all(a.parent().unwrap());
 }
+
+#[test]
+fn a_file_of_another_repository_offers_history_and_blame_in_the_editor_menu() {
+    let Some((mut app, a, b)) = two_repositories("git-history-other-repository", false) else {
+        return;
+    };
+    // 当前仓库是其中一个，打开另一个仓库里的文件。
+    let other = if app.git.root.as_deref() == Some(a.as_path()) {
+        b
+    } else {
+        a
+    };
+    assert_ne!(app.git.root.as_deref(), Some(other.as_path()));
+    app.open_path(&other.join("src/main.rs"));
+    paint(&mut app);
+    let id = app.editor.active().unwrap().id;
+    let target = crate::app::input::context_menu::MenuTarget::Editor(id);
+    app.open_context_menu(target, (0.0, 0.0));
+    let commands: Vec<MenuCommand> = menu_commands(&app).into_iter().map(|(c, _)| c).collect();
+    let history = MenuCommand::GitAction(Action::GitSelectionHistory);
+    assert!(commands.contains(&history), "{commands:?}");
+    assert!(commands.contains(&MenuCommand::ToggleBlame), "{commands:?}");
+    // 历史读的是文件所在的那个仓库。
+    app.run_menu_command(history);
+    assert!(app.log_active());
+    let view = app.editor.active().unwrap().log.as_deref().unwrap();
+    assert_eq!(view.root.as_deref(), Some(other.as_path()));
+    let _ = std::fs::remove_dir_all(other.parent().unwrap());
+}

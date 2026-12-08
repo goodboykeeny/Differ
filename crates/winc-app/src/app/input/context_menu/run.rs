@@ -679,12 +679,9 @@ impl App {
         self.focus = Focus::Tree;
     }
 
-    /// Git 模块开着、`path` 在仓库里。
+    /// Git 模块开着、`path` 在仓库里：打开的目录里有几个仓库时不必是当前仓库。
     pub(super) fn in_repo(&self, path: &Path) -> bool {
-        self.git.root.as_deref().is_some_and(|root| {
-            path.starts_with(root)
-                || winc_config::files::canonicalize(path).is_ok_and(|real| real.starts_with(root))
-        })
+        self.repository_of(path).is_some()
     }
 
     /// 返回 `path` 相对于它所在的目录（打开的目录或附加的目录）的路径；不在这些目录内或就是
