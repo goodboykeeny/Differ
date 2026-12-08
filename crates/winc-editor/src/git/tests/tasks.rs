@@ -313,6 +313,8 @@ fn a_task_patch_applies_to_another_worktree_with_untracked_and_renamed_files() {
     git_at(&tree, &["mv", "b.txt", "c [1].txt"]);
     std::fs::create_dir_all(tree.join("dir")).unwrap();
     std::fs::write(tree.join("dir/new file.txt"), "new\n").unwrap();
+    // 不是 UTF-8 的内容（Latin-1 的 é）原样留在补丁里。
+    std::fs::write(tree.join("legacy.txt"), b"caf\xe9\n").unwrap();
     std::fs::write(tree.join("a.txt"), "one\ntwo\nthree\n").unwrap();
     let (rules, cancel) = (TaskRules::default(), Cancel::default());
 
@@ -328,13 +330,18 @@ fn a_task_patch_applies_to_another_worktree_with_untracked_and_renamed_files() {
     assert_eq!(read("a.txt"), "one\ntwo\nthree\n");
     assert_eq!(read("c [1].txt"), "b\n");
     assert_eq!(read("dir/new file.txt"), "new\n");
+    assert_eq!(
+        std::fs::read(main.join("legacy.txt")).unwrap(),
+        b"caf\xe9\n"
+    );
 
     // 单个文件：只有这个文件的改动；未跟踪的文件是新增。
     let one = |name: &str| {
         let file = (changes.files.iter())
             .find(|f| f.path.ends_with(name))
             .unwrap();
-        (git.task_patch(&tree, base, std::slice::from_ref(file), false, &cancel)).unwrap()
+        let patch = git.task_patch(&tree, base, std::slice::from_ref(file), false, &cancel);
+        String::from_utf8(patch.unwrap()).unwrap()
     };
     let patch = one("a.txt");
     assert!(patch.starts_with("diff --git a/a.txt b/a.txt"), "{patch}");
@@ -348,6 +355,7 @@ fn a_task_patch_applies_to_another_worktree_with_untracked_and_renamed_files() {
     let changes = (git.task_changes(&tree, TaskRange::Uncommitted, &rules, &cancel)).unwrap();
     let base = changes.base.as_deref();
     let patch = (git.task_patch(&tree, base, &changes.files, true, &cancel)).unwrap();
+    let patch = String::from_utf8_lossy(&patch);
     assert!(
         patch.contains("+three") && !patch.contains("+two"),
         "{patch}"

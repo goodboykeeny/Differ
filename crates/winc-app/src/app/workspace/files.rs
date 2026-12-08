@@ -46,8 +46,8 @@ pub enum Pick {
     KeyFile,
     /// 远端文件树的「下载…」：选本机的目录，把参数中的各项下载到那里。
     Download(Vec<PathBuf>),
-    /// 任务视图的「保存补丁…」：选补丁文件存在哪里，参数是默认的文件名。
-    SavePatch(String),
+    /// 任务视图的「保存补丁…」：选补丁文件存在哪里；带着默认的文件名和补丁的内容。
+    SavePatch { name: String, patch: Vec<u8> },
 }
 
 /// 无法打开的文件在编辑区中给出的操作。
@@ -994,7 +994,7 @@ impl App {
                     .or_else(|| self.editor.root().map(Path::to_path_buf));
                 (name, dir)
             }
-            Pick::SavePatch(name) => (name.clone(), None),
+            Pick::SavePatch { name, .. } => (name.clone(), None),
             Pick::KeyFile => (String::new(), crate::app::remote::key_dir()),
             Pick::Open
             | Pick::OpenFolder
@@ -1025,7 +1025,7 @@ impl App {
                     files: false,
                     dir: None,
                 },
-                Pick::SaveAs(_) | Pick::SavePatch(_) => Panel::Save {
+                Pick::SaveAs(_) | Pick::SavePatch { .. } => Panel::Save {
                     name: &name,
                     dir: dir.as_deref(),
                 },
@@ -1081,7 +1081,7 @@ impl App {
                     },
                     t!("cmd-save-as"),
                 ),
-                Pick::SavePatch(_) => (
+                Pick::SavePatch { .. } => (
                     Choose::Save {
                         name: &name,
                         dir: dir.as_deref(),
@@ -1110,7 +1110,7 @@ impl App {
                 Pick::AddFolder => t!("cmd-add-folder"),
                 Pick::WslFolder(_) => t!("cmd-open-wsl-folder"),
                 Pick::SaveAs(_) => t!("cmd-save-as"),
-                Pick::SavePatch(_) => t!("menu-task-save-patch"),
+                Pick::SavePatch { .. } => t!("menu-task-save-patch"),
                 Pick::Download(_) => t!("menu-download"),
             };
             // 对话框的标题不带省略号；挂在窗口上，打开期间窗口不响应。
@@ -1137,7 +1137,9 @@ impl App {
                     | Pick::WorktreeFolder
                     | Pick::AddFolder
                     | Pick::Download(_) => dialog.pick_folder(),
-                    Pick::SaveAs(_) | Pick::SavePatch(_) => dialog.set_file_name(&name).save_file(),
+                    Pick::SaveAs(_) | Pick::SavePatch { .. } => {
+                        dialog.set_file_name(&name).save_file()
+                    }
                 };
                 let _ = proxy.send_event(UserEvent::Picked(kind, path));
             });
@@ -1177,14 +1179,7 @@ impl App {
             | Pick::BackgroundImage
             | Pick::KeyFile
             | Pick::Download(_) => None,
-            // 取消时补丁不留着。
-            Pick::SavePatch(_) => {
-                let patch = self.tasks.patch.take();
-                if let (Some(patch), Some(path)) = (patch, &path) {
-                    self.write_task_patch(path, &patch);
-                }
-                return;
-            }
+            Pick::SavePatch { .. } => None,
         };
 
         let Some(path) = path else { return };
@@ -1200,7 +1195,7 @@ impl App {
             Pick::BackgroundImage => self.set_background_image(Some(path)),
             Pick::KeyFile => self.key_file_picked(&path),
             Pick::Download(paths) => self.download(paths, path),
-            Pick::SavePatch(_) => {}
+            Pick::SavePatch { patch, .. } => self.write_task_patch(&path, &patch),
             Pick::SaveAs(id) => {
                 if self.save_document(id, Some(path))
                     && let Some(prompt) = continuation

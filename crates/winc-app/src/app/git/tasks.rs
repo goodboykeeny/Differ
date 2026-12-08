@@ -67,7 +67,7 @@ enum TaskLoaded {
     Patch {
         name: String,
         save: bool,
-        result: Result<String, String>,
+        result: Result<Vec<u8>, String>,
     },
 }
 
@@ -99,8 +99,6 @@ pub(crate) struct TaskState {
     pub current: Option<(usize, usize)>,
     /// 显示差异的标签。
     pub preview: Option<DocumentId>,
-    /// 等着选保存位置的补丁（「保存补丁…」）。
-    pub patch: Option<String>,
     /// 读取改动后要打开的文件：（工作树的目录，文件）；没有时打开第一个文件。
     reopen: Option<(PathBuf, PathBuf)>,
     scan_request: u64,
@@ -125,7 +123,6 @@ impl Default for TaskState {
             scroll: 0.0,
             current: None,
             preview: None,
-            patch: None,
             reopen: None,
             scan_request: 0,
             changes_request: 0,
@@ -481,7 +478,7 @@ impl App {
     }
 
     /// 把补丁写进 `path`。
-    pub(in crate::app) fn write_task_patch(&mut self, path: &Path, patch: &str) {
+    pub(in crate::app) fn write_task_patch(&mut self, path: &Path, patch: &[u8]) {
         let name = winc_editor::display_name(path).into_owned();
         match winc_backend::fs::write(path, patch) {
             Ok(()) => self.flash(t!("tasks-patch-saved", name = name)),
@@ -535,11 +532,10 @@ impl App {
                 TaskLoaded::Patch { name, save, result } => match result {
                     // 只有权限位之类看不出内容的改动时补丁可能是空的：不复制、不保存空的内容。
                     Ok(patch) if patch.is_empty() => self.flash(t!("tasks-patch-empty")),
-                    Ok(patch) if save => {
-                        self.tasks.patch = Some(patch);
-                        self.pick(crate::app::Pick::SavePatch(name));
-                    }
+                    Ok(patch) if save => self.pick(crate::app::Pick::SavePatch { name, patch }),
                     Ok(patch) => {
+                        // 剪贴板里只能是文本。
+                        let patch = String::from_utf8_lossy(&patch).into_owned();
                         self.set_clipboard(patch, false);
                         self.flash(t!("tasks-patch-copied"));
                     }

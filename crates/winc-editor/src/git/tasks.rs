@@ -236,7 +236,7 @@ impl Git {
     ///
     /// # Errors
     ///
-    /// `git` 运行失败时返回原因。
+    /// `git` 运行失败、文件不在 `root` 之下时返回原因。
     pub fn task_patch(
         &self,
         root: &Path,
@@ -244,7 +244,7 @@ impl Git {
         files: &[CommitFile],
         whole: bool,
         cancel: &Cancel,
-    ) -> Result<String, String> {
+    ) -> Result<Vec<u8>, String> {
         // 用户配置里的外部差异工具、前缀写法会让补丁不能应用：都按默认的来。
         let plain = [
             "--binary",
@@ -265,13 +265,15 @@ impl Git {
             if !whole {
                 for file in files.iter().filter(tracked) {
                     // 改名的文件要带上原来的路径，否则补丁里是一个新增的文件。
-                    command.args(file.from.iter().chain([&file.path]));
+                    for path in file.from.iter().chain([&file.path]) {
+                        command.arg(slash_path(root, path)?);
+                    }
                 }
             }
             patch = self.run(&mut command, STATUS_TIMEOUT, cancel)?;
         }
         for file in files.iter().filter(|f| !tracked(f)) {
-            let relative = file.path.strip_prefix(root).unwrap_or(&file.path);
+            let relative = slash_path(root, &file.path)?;
             let mut command = self.command(root);
             command.args(["diff", "--no-index"]).args(plain);
             command.args(["--", "/dev/null"]).arg(relative);
@@ -285,7 +287,8 @@ impl Git {
                 Err(e) => return Err(describe(&e)),
             }
         }
-        Ok(String::from_utf8_lossy(&patch).into_owned())
+        // 按 `git` 给的字节返回：不是 UTF-8 的文件内容换成 U+FFFD 以后补丁就应用不上了。
+        Ok(patch)
     }
 
     /// 返回 `HEAD` 与任务分支的来源的合并基：来源分支的名字和合并基的提交号。

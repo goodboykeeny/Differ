@@ -144,15 +144,18 @@ fn a_task_lists_every_project_and_steps_across_them() {
     // 右键文件行：只有这个文件；保存补丁在选了位置以后写进文件，取消时不写。
     let (x, y) = at(&app, TaskTarget::File(0, 0));
     app.context_click(x, y);
-    app.run_menu_command(MenuCommand::TaskSavePatch);
+    app.run_menu_command(MenuCommand::TaskCopyPatch);
     app.poll_tasks();
-    let one = app.tasks.patch.clone().unwrap();
+    let one = app.clipboard.copied.clone().unwrap_or_default();
     assert!(one.contains("a/a.txt") && !one.contains("new.txt"), "{one}");
     let saved = dir.join("saved.patch");
-    app.on_picked(Pick::SavePatch("task-7-core-a.txt.patch".to_owned()), None);
-    assert!(app.tasks.patch.is_none() && !saved.exists());
-    app.tasks.patch = Some(one.clone());
-    app.on_picked(Pick::SavePatch(String::new()), Some(saved.clone()));
+    let pick = || Pick::SavePatch {
+        name: String::new(),
+        patch: one.clone().into_bytes(),
+    };
+    app.on_picked(pick(), None);
+    assert!(!saved.exists());
+    app.on_picked(pick(), Some(saved.clone()));
     assert_eq!(std::fs::read_to_string(&saved).unwrap(), one);
     std::fs::remove_file(&saved).unwrap();
 
