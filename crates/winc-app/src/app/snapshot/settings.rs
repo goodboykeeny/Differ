@@ -82,8 +82,8 @@ fn settings_keyboard_walks_every_item_and_adjusts() {
     );
     assert_eq!(app.settings.selected, Setting::License);
     assert_eq!(app.settings_layout().page, SettingsPage::About);
-    // 往回走过关于页的八行（版本、更新、更新日志和五个链接），回到快捷键页的搜索框。
-    for _ in 0..8 {
+    // 往回走过关于页的六行（版本、更新、更新日志和三个链接），回到快捷键页的搜索框。
+    for _ in 0..6 {
         app.settings_move(false);
     }
     assert_eq!(app.settings.selected, Setting::KeySearch);

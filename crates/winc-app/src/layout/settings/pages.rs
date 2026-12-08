@@ -477,14 +477,7 @@ impl SettingsPage {
                 group(t!("settings-group-updates"), vec![S::Updates]),
                 group(
                     t!("settings-group-links"),
-                    vec![
-                        S::ReleaseNotes,
-                        S::Website,
-                        S::Repository,
-                        S::Community,
-                        S::Sponsor,
-                        S::License,
-                    ],
+                    vec![S::ReleaseNotes, S::Website, S::Repository, S::License],
                 ),
             ],
         }
@@ -637,7 +630,7 @@ impl Setting {
             S::Version | S::Updates | S::ReleaseNotes | S::Website | S::Repository => {
                 SettingsPage::About
             }
-            S::Community | S::Sponsor | S::License => SettingsPage::About,
+            S::License => SettingsPage::About,
             S::Keymap | S::KeyMatches | S::KeySearch => SettingsPage::Keys,
         }
     }
