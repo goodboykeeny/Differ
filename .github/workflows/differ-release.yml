@@ -217,7 +217,7 @@ jobs:
           for (const file of process.argv.slice(2)) {
             const feed = readFileSync(file);
             if (!verifyFeed(feed, key)) throw new Error(`${file} is not signed with DIFFER_UPDATE_PRIVATE_KEY`);
-            if (!feed.includes(`url="${downloadBase(version())}/Differ-${version()}-`)) throw new Error(`${file} does not list ${version()}`);
+            if (!feed.includes(`url="${downloadBase(version())}/Differ-${encodeURIComponent(version())}-`)) throw new Error(`${file} does not list ${version()}`);
           }
           CHECK
           cd release-assets
