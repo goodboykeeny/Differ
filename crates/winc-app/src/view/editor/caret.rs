@@ -3,6 +3,11 @@
 use super::*;
 use crate::app::vim::CaretShape;
 
+/// 返回光标竖线的矩形：宽 2，高为一行。
+pub(in crate::view) fn caret_rect(x: f32, y: f32, line_height: f32) -> Rect {
+    Rect::new(x, y, 2.0, line_height)
+}
+
 /// 返回 `y` 处开始、共 `rows` 段的一行中与 `clip` 相交的段（左闭右开）；`lh` 是行高。
 ///
 /// `y` 为 `f64`：长行的第一段可在屏幕之外数亿像素处，`f32` 分辨不出其中的各段。
@@ -37,16 +42,11 @@ pub(super) fn cut_by(content: &str, cap: usize) -> bool {
 
 /// 返回绘制文档 `doc` 时逐行读取的字节上限（字节）。
 ///
-/// `aligned` 表示是否按列对齐；`origin_x` 是第 0 个显示列的 x 坐标，`right` 是文本区右边缘，
-/// `cell` 是显示列的宽度（均为逻辑像素）。
+/// `aligned` 表示是否按列对齐；`origin_x`、`right`、`cell` 为第 0 列的 x 坐标、文本区右边缘和列宽。
 ///
-/// 大文件不换行时只需读取到右边缘：每个字符至少占 1 个显示列、最多 4 字节，另留 2 列余量。
-/// 一屏数十条超长行各按 [`MAX_LINE_BYTES`] 读取并解码，实测约占一帧的两成。其余情况
-/// （行在内存中，或换行、按列对齐需要更多字符）返回 `MAX_LINE_BYTES`。
-///
-/// 不换行时横向滚动到各行开头的 [`MAX_LINE_CHARS`] 个字符都在左边缘之外（`left` 是左边缘，
-/// 每个字符最多占 `tab_width` 或 2 个显示列）之后，屏幕上只有展开的超长行按列读取的部分：
-/// 此时只读取 [`HEAD_PROBE`] 字节，用于判断该行是否还有更多内容。
+/// 大文件不换行时只需读取到右边缘：每个字符至少占 1 个显示列、最多 4 字节，另留 2 列余量；其余情况
+/// 返回 `MAX_LINE_BYTES`。横向滚动到各行开头的 [`MAX_LINE_CHARS`] 个字符都在左边缘 `left`（每个字符
+/// 最多占 `tab_width` 或 2 个显示列）之外时，只读取 [`HEAD_PROBE`] 字节。
 pub(super) fn line_read_cap(
     doc: &winc_editor::Document,
     aligned: bool,
@@ -120,7 +120,7 @@ fn clamp_lines(range: &Range<usize>, lines: &Range<usize>) -> Range<usize> {
 pub(super) fn draw_wrapped_selection(
     app: &App,
     frame: &mut Frame<'_>,
-    selection: Selection,
+    (selection, underline): (Selection, Option<Color>),
     segments: &[Range<usize>],
     origin_x: f32,
     row_y: &dyn Fn(usize) -> f64,
@@ -167,6 +167,11 @@ pub(super) fn draw_wrapped_selection(
             };
             let (first_part, first_col, ends) =
                 (window.as_deref()).map_or((0, 0, true), |w| (w.part, w.col, w.ends));
+            // 按窗口读取的长行和截断的行没有内联提示。
+            let gaps = match window.is_none() && !truncated {
+                true => doc.inlay_gaps(line),
+                false => text::Gaps::NONE,
+            };
             let line_start = line_start + first_col;
             let len = chars.len();
             let line_end = line_end(text, line, line_start, len, truncated);
@@ -181,10 +186,15 @@ pub(super) fn draw_wrapped_selection(
                 // 该段的末尾：最后一段为行尾，其他段到下一段的开头（不含）。
                 let end = if last { line_end } else { b };
                 let x_at = |pos: usize| {
-                    let col = (pos - line_start).min(len);
-                    let span = &chars[r.start..col.max(r.start)];
-                    origin_x
-                        + text::slice_cells(span, breaks.indent_of(part), tab_width) as f32 * cell
+                    let col = (pos - line_start).min(len).max(r.start);
+                    let mut cells = breaks.indent_of(part);
+                    let mut behind = text::Behind::default();
+                    let mut gap = text::GapCursor::new(gaps, r.start);
+                    for (i, &c) in chars[r.start..col].iter().enumerate() {
+                        cells += gap.at(r.start + i);
+                        cells += behind.cells(c, cells, tab_width);
+                    }
+                    origin_x + cells as f32 * cell
                 };
                 // 最后一段按行尾判断；其他段只检查该段内的字符。
                 let covered = if last {
@@ -213,6 +223,10 @@ pub(super) fn draw_wrapped_selection(
     };
     for (i, &(y, span)) in rows.iter().enumerate() {
         let Some((x0, x1)) = span else { continue };
+        if let Some(color) = underline {
+            frame.rect_clipped(underline_rect(x0, x1, y, lh), 0.0, color, clip);
+            continue;
+        }
         let above = i.checked_sub(1).and_then(|j| rows[j].1);
         let below = rows.get(i + 1).and_then(|r| r.1);
         let radius = |covered: bool| if covered { 0.0 } else { RADIUS_SELECTION };
@@ -222,8 +236,13 @@ pub(super) fn draw_wrapped_selection(
             radius(covers(below, x1 - 1.0)),
             radius(covers(below, x0 + 1.0)),
         ];
-        frame.rect_corners(Rect::new(x0, y, x1 - x0, lh), color, radii, clip);
+        frame.rect_corners(Rect::new(x0, y, x1 - x0, lh), radii, color, clip);
     }
+}
+
+/// 返回一行中 `x0` 到 `x1` 一段文字的下划线：线宽 1 逻辑像素，距行底 2 逻辑像素。
+pub(super) fn underline_rect(x0: f32, x1: f32, y: f32, line_height: f32) -> Rect {
+    Rect::new(x0, y + line_height - 2.0, x1 - x0, 1.0)
 }
 
 /// 返回选区的底色；编辑区没有键盘焦点时使用较淡的 `Palette::selection_inactive`。
@@ -245,7 +264,7 @@ fn selection_color(app: &App) -> Color {
 pub(super) fn draw_selection(
     app: &App,
     frame: &mut Frame<'_>,
-    selection: Selection,
+    (selection, underline): (Selection, Option<Color>),
     segments: &[Range<usize>],
     columns: Option<&Columns>,
     origin_x: f32,
@@ -308,7 +327,10 @@ pub(super) fn draw_selection(
                     let cells = match columns {
                         Some(_) => cells[col.min(cells.len() - 1)],
                         None if whole => doc.col_to_cell(line, col, tab_width),
-                        None => text::col_to_cell(slice, col, tab_width),
+                        None if truncated => text::col_to_cell(slice, col, tab_width),
+                        None => {
+                            text::col_to_cell_gapped(slice, col, tab_width, doc.inlay_gaps(line))
+                        }
                     };
                     // 展开的行可达数百万列，按 `f64` 相加。
                     (f64::from(origin_x) + cells as f64 * f64::from(cell)) as f32
@@ -340,6 +362,11 @@ pub(super) fn draw_selection(
         if !segments.iter().any(|r| r.contains(&line)) {
             continue;
         }
+        if let Some(color) = underline {
+            let rect = underline_rect(x0, x1, row_y(line), app.fonts.line_height);
+            frame.rect_clipped(rect, 0.0, color, clip);
+            continue;
+        }
 
         let above = i.checked_sub(1).and_then(|j| spans[j].1);
         let below = spans.get(i + 1).and_then(|s| s.1);
@@ -351,11 +378,11 @@ pub(super) fn draw_selection(
             radius(covers(below, x0 + 1.0)),
         ];
         let rect = Rect::new(x0, row_y(line), x1 - x0, app.fonts.line_height);
-        frame.rect_corners(rect, color, radii, clip);
+        frame.rect_corners(rect, radii, color, clip);
     }
 }
 
-/// 绘制光标，或输入法正在组字的文本；返回输入法候选框应对齐的矩形。
+/// 绘制光标，或输入法正在组字的文本及其中的光标；返回输入法候选框应对齐的矩形。
 pub(in crate::view) fn draw_caret(
     app: &App,
     frame: &mut Frame<'_>,
@@ -364,26 +391,26 @@ pub(in crate::view) fn draw_caret(
     baseline: f32,
     clip: Rect,
 ) -> Rect {
-    let p = app.palette;
+    let p = &*app.palette;
     let (cell, tab_width) = (app.metrics.cell, app.editor.active_tab_width());
     let preedit = app.preedit_at(Focus::Editor);
 
     if preedit.is_empty() {
         caret_bar(app, frame, x, y, clip);
-        return Rect::new(x, y, 2.0, app.fonts.line_height);
+        return caret_rect(x, y, app.fonts.line_height);
     }
 
     let chars: Vec<char> = preedit.chars().collect();
     let cells = loose_cells(&chars, tab_width);
     let width = cells.iter().sum::<usize>() as f32 * cell;
-    frame.rect_clipped(
+    frame.surface_clipped(
         Rect::new(x, y, width, app.fonts.line_height),
-        p.editor_bg,
         0.0,
+        p.editor_bg,
         clip,
     );
     let mut px = x;
-    let font = (FontKind::Mono, app.fonts.code, cell);
+    let font = (Font::mono(app.fonts.code), cell);
     // emoji 序列随首字符整体绘制；`joined` 之前的字符已经绘制。
     let mut joined = 0;
 
@@ -397,11 +424,28 @@ pub(in crate::view) fn draw_caret(
 
     frame.rect_clipped(
         Rect::new(x, baseline + 3.0, width, 1.0),
-        p.accent,
         0.0,
+        p.accent,
         clip,
     );
-    Rect::new(px, y, 2.0, app.fonts.line_height)
+    let at = preedit_cursor_x(app, preedit, &cells, x, cell);
+    if let Some(at) = at {
+        caret_bar(app, frame, at, y, clip);
+    }
+    caret_rect(at.unwrap_or(px), y, app.fonts.line_height)
+}
+
+/// 返回按格排列的组字文字 `text` 中输入法光标的横坐标（[`App::preedit_cursor`]）：`cells` 是
+/// 各字所占的格数，`x` 是组字文字的左边缘，`cell` 是一格的宽度。没有光标时为 `None`。
+pub(in crate::view) fn preedit_cursor_x(
+    app: &App,
+    text: &str,
+    cells: &[usize],
+    x: f32,
+    cell: f32,
+) -> Option<f32> {
+    let before = text[..app.preedit_cursor(text)?].chars().count();
+    Some(x + cells[..before].iter().sum::<usize>() as f32 * cell)
 }
 
 /// 绘制 Vim 模式的光标：覆盖字符 `c` 的块、字符下方的横线，或空心的块。
@@ -418,7 +462,7 @@ pub(in crate::view) fn draw_modal_caret(
     shape: CaretShape,
     clip: Rect,
 ) {
-    let p = app.palette;
+    let p = &*app.palette;
     let cell = app.metrics.cell;
     let under = under.filter(|&(chars, col)| col < chars.len());
     // 光标位于 emoji 序列上时块覆盖整个序列，否则取调用方给出的宽度。
@@ -440,22 +484,57 @@ pub(in crate::view) fn draw_modal_caret(
                 Rect::new(block.x, block.y, 1.0, block.h),
                 Rect::new(block.right() - 1.0, block.y, 1.0, block.h),
             ] {
-                frame.rect_clipped(edge, p.caret, 0.0, clip);
+                frame.rect_clipped(edge, 0.0, p.caret, clip);
             }
         }
         CaretShape::Underline if app.blink.visible => {
             let line = Rect::new(block.x, block.bottom() - 2.0, block.w, 2.0);
-            frame.rect_clipped(line, p.caret, 0.0, clip);
+            frame.rect_clipped(line, 0.0, p.caret, clip);
         }
         CaretShape::Block if app.blink.visible => {
-            frame.rect_clipped(block, p.caret, 1.0, clip);
+            frame.rect_clipped(block, 1.0, p.caret, clip);
             if let Some((chars, col)) = under.filter(|&(chars, col)| !chars[col].is_whitespace()) {
-                let font = (FontKind::Mono, app.fonts.code, cell);
+                let font = (Font::mono(app.fonts.code), cell);
                 let at = (x, baseline);
-                draw_grid_char(frame, font, at, (chars, col), p.editor_bg, clip);
+                draw_grid_cluster(frame, font, at, (chars, col), p.editor_bg, clip);
             }
         }
         CaretShape::Underline | CaretShape::Block => {}
+    }
+}
+
+/// 绘制可编辑文字中的主光标，形状取自 [`App::styled_caret`]；返回输入法候选框应对齐的矩形。
+///
+/// `(x, y, width)` 与 `under` 见 [`draw_modal_caret`]；输入法组字时按 [`draw_caret`] 绘制。
+pub(in crate::view) fn draw_text_caret(
+    app: &App,
+    frame: &mut Frame<'_>,
+    (x, y, width): (f32, f32, f32),
+    under: Option<(&[char], usize)>,
+    baseline: f32,
+    clip: Rect,
+) -> Rect {
+    match app.styled_caret() {
+        Some(shape) if app.preedit_at(Focus::Editor).is_empty() => {
+            draw_modal_caret(app, frame, (x, y, width), under, baseline, shape, clip);
+            caret_rect(x, y, app.fonts.line_height)
+        }
+        _ => draw_caret(app, frame, x, y, baseline, clip),
+    }
+}
+
+/// 绘制可编辑文字中主光标以外的光标，形状取自 [`App::styled_caret`]；参数见 [`draw_text_caret`]。
+pub(in crate::view) fn draw_extra_caret(
+    app: &App,
+    frame: &mut Frame<'_>,
+    (x, y, width): (f32, f32, f32),
+    under: Option<(&[char], usize)>,
+    baseline: f32,
+    clip: Rect,
+) {
+    match app.styled_caret() {
+        Some(shape) => draw_modal_caret(app, frame, (x, y, width), under, baseline, shape, clip),
+        None => caret_bar(app, frame, x, y, clip),
     }
 }
 
@@ -463,7 +542,7 @@ pub(in crate::view) fn draw_modal_caret(
 pub(in crate::view) fn caret_bar(app: &App, frame: &mut Frame<'_>, x: f32, y: f32, clip: Rect) {
     if app.blink.visible {
         let bar = Rect::new(x.round(), y + 1.0, 2.0, app.fonts.line_height - 2.0);
-        frame.rect_clipped(bar, app.palette.caret, 1.0, clip);
+        frame.rect_clipped(bar, 1.0, app.palette.caret, clip);
     }
 }
 

@@ -8,6 +8,8 @@ pub(super) mod motion;
 pub(super) mod status_bar;
 pub(super) mod words;
 
+pub(crate) use status_bar::install_extension_languages;
+
 /// 状态栏的界面状态：临时消息及其期限、可点击的区域、内容切换的过渡。
 #[derive(Default)]
 pub struct StatusState {
@@ -18,4 +20,9 @@ pub struct StatusState {
     pub(crate) motion: StatusMotion,
     /// Markdown 文档的字数。
     pub(crate) words: words::Words,
+    /// 后台为目录菜单读好的目录及其菜单项。
+    pub(in crate::app) folders: breadcrumb::Listed,
+    /// 等目录读好后要弹出的系统目录菜单。
+    #[cfg(target_os = "macos")]
+    pub(in crate::app) crumb: Option<breadcrumb::PendingMenu>,
 }

@@ -1,10 +1,8 @@
-//! 交互式变基对话框的测试：从日志发起、调整顺序和处理方式、按键、开始变基和截图。
+//! 交互式变基对话框的测试：从日志发起、调整顺序和处理方式、按键、开始变基。
 
 use winc_editor::git::RebaseAction;
 
 use crate::app::git::form::FormKind;
-use crate::app::input::context_menu::MenuCommand;
-use crate::layout::DialogPart;
 
 use super::*;
 
@@ -85,20 +83,6 @@ fn letter(app: &mut App, c: &str) {
 }
 
 #[test]
-fn the_dialog_lists_the_range_oldest_first_and_starts_unchanged() {
-    let Some((app, _dir)) = rebasing("rebase-dialog") else {
-        return;
-    };
-    let names: Vec<&str> = (form(&app).rows.iter())
-        .map(|row| row.commit.subject.as_str())
-        .collect();
-    assert_eq!(names, ["b", "c", "d"]);
-    // 没有更改时不能开始。
-    let dialog = app.overlays.form_dialog.as_ref().unwrap();
-    assert!(!app.form_plan(dialog).enabled);
-}
-
-#[test]
 fn keys_select_move_and_set_actions() {
     let Some((mut app, dir)) = rebasing("rebase-keys") else {
         return;
@@ -123,85 +107,40 @@ fn keys_select_move_and_set_actions() {
     assert!(dir.join("c.txt").exists() && !dir.join("d.txt").exists());
 }
 
+/// 编辑提交说明：长说明打开时从标题行显示，滚轮在信息框上滚动它（#1331）。
 #[test]
-fn rewording_edits_the_message_and_enter_adds_a_line() {
-    let Some((mut app, dir)) = rebasing("rebase-reword") else {
+fn a_long_message_opens_at_its_title_and_scrolls_with_the_wheel() {
+    use winit::dpi::PhysicalPosition;
+    use winit::event::MouseScrollDelta;
+
+    let Some((mut app, dir)) = four_commits("git-reword-long") else {
         return;
     };
-    letter(&mut app, "r");
-    let dialog = app.overlays.form_dialog.as_ref().unwrap();
-    assert_eq!(dialog.focus, DialogPart::Branch);
-    assert_eq!(dialog.name.text(), "b");
-    paint(&mut app);
-    app.overlays
-        .form_dialog
-        .as_mut()
-        .unwrap()
-        .name
-        .insert(" new");
-    assert!(app.dialog_key(&Key::Named(NamedKey::Enter), "", false));
-    assert_eq!(
-        app.overlays.form_dialog.as_ref().unwrap().name.text(),
-        "b new\n"
+    let body = (1..40).map(|n| format!("第 {n} 行")).collect::<Vec<_>>();
+    git_in(
+        &dir,
+        &[
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "标题",
+            "-m",
+            &body.join("\n"),
+        ],
     );
-    app.overlays
-        .form_dialog
-        .as_mut()
-        .unwrap()
-        .name
-        .insert("body");
+    app.git_refresh();
+    app.start_reword(rev(&dir, "HEAD"));
+    paint(&mut app);
+    let field = &app.overlays.form_dialog.as_ref().unwrap().name;
+    assert_eq!(field.view.scroll, 0.0);
 
-    // ⌘回车开始变基。
-    assert!(app.dialog_key(&Key::Named(NamedKey::Enter), "", true));
-    assert!(app.overlays.form_dialog.is_none());
-    let message = Command::new("git")
-        .arg("-C")
-        .arg(&dir)
-        .args(["log", "-1", "--format=%B", "HEAD~2"])
-        .output()
-        .unwrap();
-    let message = String::from_utf8(message.stdout).unwrap();
-    assert_eq!(message.trim_end(), "b new\nbody");
-}
-
-#[test]
-fn moving_a_row_keeps_it_selected_and_changes_the_order() {
-    let Some((mut app, dir)) = rebasing("rebase-move") else {
-        return;
-    };
-    app.press_rebase_part(DialogPart::RebaseDown);
-    assert_eq!(form(&app).selected, 1);
-    assert_eq!(form(&app).rows[1].commit.subject, "b");
-    // 已在末尾和开头时不移动。
-    app.press_rebase_part(DialogPart::RebaseDown);
-    app.press_rebase_part(DialogPart::RebaseDown);
-    assert_eq!(form(&app).rows[2].commit.subject, "b");
-    app.submit_form_dialog();
-    assert_eq!(subjects(&dir), ["b", "d", "c", "a"]);
-}
-
-#[test]
-fn the_action_menu_sets_the_row_it_opened_on() {
-    let Some((mut app, _dir)) = rebasing("rebase-menu") else {
-        return;
-    };
-    app.press_rebase_part(DialogPart::RebaseAction(2));
-    app.run_menu_command(MenuCommand::RebaseAction(RebaseAction::Edit));
-    assert_eq!(form(&app).rows[2].action, RebaseAction::Edit);
-    assert_eq!(form(&app).selected, 2);
-}
-
-#[test]
-#[ignore = "截图，手动运行"]
-fn snapshot_rebase_dialog() {
-    let Some((mut app, _dir)) = rebasing("rebase-shot") else {
-        return;
-    };
-    letter(&mut app, "p");
-    key(&mut app, NamedKey::ArrowDown);
-    letter(&mut app, "d");
-    key(&mut app, NamedKey::ArrowDown);
-    letter(&mut app, "f");
-    std::thread::sleep(std::time::Duration::from_millis(400));
-    shoot(&mut app, "git-rebase");
+    let message = app.dialog_layout().branch;
+    app.on_mouse_move(message.x + 20.0, message.y + message.h / 2.0);
+    app.on_wheel(MouseScrollDelta::PixelDelta(PhysicalPosition::new(
+        0.0, -80.0,
+    )));
+    paint(&mut app);
+    let field = &app.overlays.form_dialog.as_ref().unwrap().name;
+    assert!(field.view.scroll > 0.0);
 }

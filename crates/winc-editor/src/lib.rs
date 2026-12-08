@@ -25,16 +25,19 @@ mod workspace;
 mod test_util;
 
 pub use document::content::Content;
+pub use document::diagnostics::ProblemLines;
 pub use document::disk::{
     DiskRead, DiskSync, DiskTake, DiskTaken, EncodingRead, EncodingReread, HandedSave, Opened,
-    Reread, SaveJob, Saved,
+    Reread, SaveJob, Saved, saved_text,
 };
 pub use document::encoding::Encoding;
 pub use document::large::LargeText;
+pub use document::lsp::Inlay;
 pub use document::progress::ReadProgress;
 pub use document::{
-    COPY_LIMIT, DiskChange, Document, DocumentId, EDIT_LIMIT, LARGE_FILE, OpenError, PictureState,
-    PreviewKind, PreviewMode, Reading, TableState, TableView, Unsupported, looks_binary, size_text,
+    ByteEdit, COPY_LIMIT, DiskChange, Document, DocumentId, EDIT_LIMIT, LARGE_FILE, OpenError,
+    PictureState, PreviewKind, PreviewMode, Reading, TableState, TableView, Unsupported,
+    line_highlight_tokens, looks_binary, opens_as_large, size_text,
 };
 pub use document::{editorconfig, encoding};
 pub use editing::command::Command;
@@ -42,20 +45,27 @@ pub use editing::cursors::MAX_CURSORS;
 pub use editing::folding::{Fold, FoldCommand, Folds, LineWindow, WrapJob, WrapResult};
 pub use editing::long_lines::LineSpan;
 pub use editing::modal::ModalPattern;
-pub use editing::search::{MAX_MATCHES, Search, TextSearch};
+pub use editing::search::{
+    FIRST_SLICE as FIRST_SEARCH_SLICE, MAX_MATCHES, SLICE as SEARCH_SLICE, Search, TextSearch,
+};
 pub use editing::{paste, scopes};
 pub use navigation::bookmarks::{BookmarkMap, Bookmarks};
-pub use navigation::{bookmarks, definition, keypath, symbols, usages};
-pub use tools::{format, host, remote_env, shell, wsl};
+pub use navigation::{bookmarks, definition, goto, keypath, links, symbols, usages};
+pub use tools::{ai, format, host, http, latex, remote_env, shell, wsl};
+pub use winc_search::{DEFAULT_EXCLUDE, rules_for, set_exclude};
 pub use workspace::copying::Copying;
 pub use workspace::picker::{FileIndex, IndexedFile, MAX_RESULTS as PICKER_MAX_RESULTS};
 pub use workspace::project_search::{
     FileResult, LineMatch, MAX_RESULTS, MAX_THREADS as MAX_SEARCH_THREADS, ProjectSearch, Query,
-    ReplacePreview, replace_in_document, replace_in_file,
+    ReplacePreview, Untitled, replace_in_document, replace_in_file, untitled_id, untitled_key,
+};
+pub use workspace::prompt::{
+    MAX_PROMPT_BYTES, MAX_PROMPT_FILES, Prompt, PromptFile, prompt, prompt_folder_paths,
 };
 pub use workspace::tree::{
-    DirEntry, DirListing, DirScan, EXPAND_DIRS, Entry, EntryKind, Workspace, copy_entry, create_at,
-    list_dir, move_at, natural_cmp, rename_at, segment_name,
+    DirEntry, DirFetch, DirFetched, DirListing, DirScan, EXPAND_DIRS, Entry, EntryKind, Expansion,
+    FolderLinks, Listing, Workspace, copy_entry, create_at, list_dir, list_dir_with, move_at,
+    natural_cmp, rename_at, segment_name, sort_entries,
 };
 pub use workspace::watch::{Changes, Watcher};
 
@@ -75,6 +85,8 @@ pub struct Editor {
     pub workspace: Option<Workspace>,
     /// 是否把全部文档设为只读。
     all_locked: bool,
+    /// CSV、TSV 是否按列对齐显示（见 [`Self::set_align_columns`]）。
+    align_columns: bool,
     /// 默认的制表符显示宽度（列）。
     ///
     /// 只作用于未设置制表符宽度的文档；文档可经状态栏或 `.editorconfig` 覆盖，见
@@ -82,6 +94,8 @@ pub struct Editor {
     pub tab_width: usize,
     /// 新打开的差异是否单栏显示。
     pub diff_unified: bool,
+    /// 新打开的差异是否折叠较长的未更改内容。
+    pub diff_collapse: bool,
     /// 未打开文件的书签，键为文件的规范路径。
     ///
     /// 打开文件时移入对应文档，关闭标签时从文档取回。无法打开的文件（占位标签）没有文本，
@@ -91,7 +105,7 @@ pub struct Editor {
     pub folds: FoldMap,
     /// 各类可预览的文件读取完成时采用的显示方式（[`Editor::finish_load`]），按
     /// [`PreviewKind::ALL`] 的顺序；默认为源代码。
-    pub preview_defaults: [PreviewMode; 3],
+    pub preview_defaults: [PreviewMode; PreviewKind::ALL.len()],
     next_id: u64,
 }
 
@@ -103,11 +117,13 @@ impl Default for Editor {
             panes: panes::Panes::default(),
             workspace: None,
             all_locked: false,
+            align_columns: true,
             tab_width: 4,
             diff_unified: false,
+            diff_collapse: true,
             bookmarks: BookmarkMap::new(),
             folds: FoldMap::new(),
-            preview_defaults: [PreviewMode::Source; 3],
+            preview_defaults: [PreviewMode::Source; PreviewKind::ALL.len()],
             next_id: 0,
         }
     }
@@ -154,39 +170,97 @@ impl Editor {
 
     /// 打开文件并切换到其标签，返回标签序号（从 0 起）。
     ///
-    /// 路径规范化后与已打开文档相同时直接切换到已有标签，不重复读取。无法打开的文件（二进制、
-    /// 超过大小上限、读取失败）同样占用一个占位标签，编辑区显示原因。读取在调用线程上进行；
-    /// 界面线程上改用 [`Editor::open_tab`]，在后台读取。
+    /// 换成文档路径的写法（[`Self::document_path`]）后与已打开文档相同时直接切换到已有标签，
+    /// 不重复读取。无法打开的文件（二进制、超过大小上限、读取失败）同样占用一个占位标签，编辑区
+    /// 显示原因。读取在调用线程上进行；界面线程上改用 [`Editor::open_tab`]，在后台读取。
     pub fn open(&mut self, path: &Path) -> usize {
         let index = self.open_tab(path);
         self.load(index);
         index
     }
 
+    /// 返回 `path` 作为文档路径的写法，见 [`FolderLinks::document_path`]。
+    ///
+    /// 已打开文档的路径都是该写法；与它们比较的路径先经过这里。
+    pub fn document_path(&self, path: &Path) -> PathBuf {
+        match &self.workspace {
+            Some(ws) => ws.links().document_path(path),
+            None => canonical_path(path),
+        }
+    }
+
+    /// 返回工作区中经符号链接打开的文件夹（见 [`FolderLinks`]）；没有打开目录时为空。
+    pub fn folder_links(&self) -> FolderLinks {
+        (self.workspace.as_ref()).map_or_else(FolderLinks::default, |ws| ws.links().clone())
+    }
+
     /// 为 `path` 创建标签并切换过去，返回标签序号，不读取文件。
     ///
     /// 新开的标签尚未读取（[`Document::pending`]），由调用方在后台读取（[`Editor::begin_load`]）。
-    /// 路径规范化后与已打开文档相同时切换到已有标签。
+    /// 换成文档路径的写法（[`Self::document_path`]）后与已打开文档相同时切换到已有标签。
     pub fn open_tab(&mut self, path: &Path) -> usize {
         let index = self.open_pending(path);
         self.active = Some(index);
         index
     }
 
+    /// 同 [`Self::open_tab`]，供命令行给出的文件使用：文件不存在时读取后成为对应该路径的新文件
+    /// （[`Document::is_new_file`]），保存时才写入磁盘。
+    ///
+    /// 已有的标签尚未读取时同样按新文件读取；是此前读取失败的占位标签时改回尚未读取，重新读取。
+    /// 路径中间的一段不是目录时建不出该文件，仍是说明原因的占位标签。
+    pub fn open_tab_or_new(&mut self, path: &Path) -> usize {
+        let index = self.open_tab(path);
+        let unreadable = matches!(
+            self.documents[index].unsupported,
+            Some(Unsupported::Unreadable(_))
+        );
+        if unreadable {
+            self.reopen(index, false);
+        }
+        let doc = &mut self.documents[index];
+        if doc.is_pending() {
+            doc.read_as_new();
+        }
+        index
+    }
+
     /// 为 `path` 创建一个尚未读取的标签（[`Document::pending`]），不切换过去，返回标签序号。
     ///
-    /// 用于恢复会话：切换到该标签时再读取文件。路径规范化后与已打开文档相同时返回已有标签。
+    /// 用于恢复会话：切换到该标签时再读取文件。与已打开文档相同时返回已有标签，比较方法同
+    /// [`Self::open_tab`]。`path` 与文档路径的写法不同时记入 [`Document::opened_path`]；
+    /// 以文档路径本身打开已有标签时保留原有记录，见 [`Self::choose_spelling`]。
     pub fn open_pending(&mut self, path: &Path) -> usize {
-        let canonical = canonical_path(path);
+        let canonical = self.document_path(path);
+        let opened_path = (path != canonical).then(|| path.to_path_buf());
         if let Some(index) = self
             .documents
             .iter()
             .position(|d| d.path.as_deref() == Some(canonical.as_path()))
         {
+            // 文件内的跳转、导航等以文档路径重新打开，不改变用户打开文件时选用的写法。
+            if opened_path.is_some() {
+                self.documents[index].opened_path = opened_path;
+            }
             return self.bring(index);
         }
         let id = self.allocate_id();
-        self.insert_tab(Document::pending(id, canonical))
+        let mut doc = Document::pending(id, canonical);
+        doc.opened_path = opened_path;
+        self.insert_tab(doc)
+    }
+
+    /// 把 `path` 记为对应的已打开文档在文件树中的写法（[`Document::opened_path`]），用于用户在
+    /// 文件树或快速打开中选择了 `path` 这一项时；对应的文档尚未打开时不做事。
+    ///
+    /// 与 [`Self::open_pending`] 不同，`path` 就是文档路径时清除原有记录。访问文件系统，
+    /// 耗时同 [`Self::document_path`]。
+    pub fn choose_spelling(&mut self, path: &Path) {
+        let canonical = self.document_path(path);
+        let found = (self.documents.iter_mut()).find(|d| d.path.as_ref() == Some(&canonical));
+        if let Some(doc) = found {
+            doc.opened_path = (path != canonical).then(|| path.to_path_buf());
+        }
     }
 
     /// 第 `index` 个标签尚未读取（[`Document::pending`]）时在当前线程读入文件，返回是否已读取。
@@ -209,14 +283,16 @@ impl Editor {
             path: doc.path.clone()?,
             as_text: doc.reads_as_text(),
             hex: doc.reads_as_hex(),
-            encoding: doc.reads_with(),
+            encoding: doc.chosen_encoding(),
+            new: doc.reads_as_new(),
             progress: ReadProgress::default(),
         })
     }
 
     /// 用后台读取的文件 `loaded` 替换对应标签的内容，返回该标签的序号；无法替换时返回 `None`。
     ///
-    /// 读取失败的文件替换为说明原因的占位标签。文档标识不变，`revision` 在原有值上继续递增，
+    /// 读取失败的文件替换为说明原因的占位标签；文件不存在、标签由命令行给出时换成新文件（见
+    /// [`Self::open_tab_or_new`]）。文档标识不变，`revision` 在原有值上继续递增，
     /// 按（标识、版本号）缓存的结果随之作废。读取期间标签已关闭、已经读取（经 [`Editor::load`]
     /// 就地读取）或路径已改变时不做改动，返回 `None`。
     pub fn finish_load(&mut self, loaded: LoadedFile) -> Option<usize> {
@@ -225,7 +301,12 @@ impl Editor {
         if !doc.is_pending() || doc.path.as_deref() != Some(loaded.path.as_path()) {
             return None;
         }
-        let mut fresh = Document::from_opened(loaded.id, loaded.path, loaded.opened);
+        // 读取发出之后才由命令行给出的标签（见 `open_tab_or_new`）同样按新文件换入。
+        let new = (loaded.new || doc.reads_as_new()) && loaded.opened.creatable();
+        let mut fresh = match new {
+            true => Document::new_file(loaded.id, loaded.path, loaded.opened),
+            false => Document::from_opened(loaded.id, loaded.path, loaded.opened),
+        };
         fresh.keep_chosen(loaded.encoding);
         // 可预览的文件按该类文件最近一次选择的方式显示。
         let kind = fresh.preview_kind();
@@ -301,7 +382,7 @@ impl Editor {
     ///
     /// 已存在标题相同且没有对应文件的标签时，替换其内容而不新开标签。返回标签序号（从 0 起）。
     pub fn show_output(&mut self, title: &str, text: &str) -> usize {
-        self.show_readonly(title, |id| Document::output(id, title, text))
+        self.show_readonly(title, None, |id| Document::output(id, title, text))
     }
 
     /// 更新标题为 `title` 的输出标签，不切换标签：`more` 有值时接在末尾（光标和滚动位置不动），
@@ -310,7 +391,7 @@ impl Editor {
     /// 用于输出在标签开着的时候有了新内容：标签已经关闭时不再打开。
     pub fn refresh_output(&mut self, title: &str, more: Option<&str>, text: &str) -> bool {
         let found = (self.documents.iter_mut())
-            .find(|d| d.path.is_none() && d.title.as_deref() == Some(title));
+            .find(|d| !d.terminal && d.path.is_none() && d.title.as_deref() == Some(title));
         let Some(slot) = found else {
             return false;
         };
@@ -328,7 +409,15 @@ impl Editor {
     ///
     /// 已存在标题相同且没有对应文件的标签时，替换其内容而不新开标签。返回标签序号（从 0 起）。
     pub fn show_reading(&mut self, title: &str, reading: Reading) -> usize {
-        self.show_readonly(title, |id| Document::reading(id, title, reading))
+        self.show_readonly(title, None, |id| Document::reading(id, title, reading))
+    }
+
+    /// 新建终端标签并切换过去，返回标签序号；同名终端仍各占一个标签。
+    pub fn new_terminal(&mut self, title: &str) -> usize {
+        let id = self.allocate_id();
+        let index = self.insert_tab(Document::terminal(id, title));
+        self.active = Some(index);
+        index
     }
 
     /// 把阅读标签 `id` 的内容换成 `reading`，标题不变，不切换标签；返回是否有这个标签。
@@ -347,22 +436,23 @@ impl Editor {
 
     /// 在标签 `slot` 中显示并排差异（替换原有内容）并切换到该标签，返回标签序号（从 0 起）。
     ///
-    /// `slot` 已经关闭或不是差异标签时按 [`Editor::show_diff`] 查找或新建。逐个预览多个文件的
-    /// 改动时只占一个标签。
+    /// `slot` 不可用时按标题查找或新建。查找标签时跳过 `except`。
     pub fn show_diff_in(
         &mut self,
         slot: Option<DocumentId>,
         title: &str,
         mut view: diff_view::DiffView,
+        except: Option<DocumentId>,
     ) -> usize {
         view.set_unified(self.diff_unified);
-        let index = slot.and_then(|id| {
+        view.set_collapse(self.diff_collapse, 0);
+        let index = slot.filter(|&id| Some(id) != except).and_then(|id| {
             self.documents
                 .iter()
                 .position(|d| d.id == id && d.diff.is_some())
         });
         let Some(index) = index else {
-            return self.show_diff(title, view);
+            return self.show_readonly(title, except, |id| Document::diff(id, title, view));
         };
         let doc = &mut self.documents[index];
         let fresh = Document::diff(doc.id, title, view);
@@ -401,19 +491,25 @@ impl Editor {
     /// 在只读标签中显示并排差异，标签标题为 `title`，并切换到该标签。
     ///
     /// 已存在标题相同、没有对应文件的标签时，替换为新的差异而不新开标签。返回标签序号（从 0 起）。
-    pub fn show_diff(&mut self, title: &str, mut view: diff_view::DiffView) -> usize {
-        view.set_unified(self.diff_unified);
-        self.show_readonly(title, |id| Document::diff(id, title, view))
+    pub fn show_diff(&mut self, title: &str, view: diff_view::DiffView) -> usize {
+        self.show_diff_in(None, title, view, None)
     }
 
     /// 在没有对应文件、标题为 `title` 的标签中显示 `make` 创建的文档并切换到该标签。
     ///
     /// 已有这样的标签时替换内容、保留文档标识，没有时新建。返回标签序号（从 0 起）。
-    fn show_readonly(&mut self, title: &str, make: impl FnOnce(DocumentId) -> Document) -> usize {
-        let existing = self
-            .documents
-            .iter()
-            .position(|d| d.path.is_none() && d.title.as_deref() == Some(title));
+    fn show_readonly(
+        &mut self,
+        title: &str,
+        except: Option<DocumentId>,
+        make: impl FnOnce(DocumentId) -> Document,
+    ) -> usize {
+        let existing = self.documents.iter().position(|d| {
+            Some(d.id) != except
+                && !d.terminal
+                && d.path.is_none()
+                && d.title.as_deref() == Some(title)
+        });
         let index = match existing {
             Some(index) => {
                 let slot = &mut self.documents[index];
@@ -449,9 +545,29 @@ impl Editor {
         (index, true)
     }
 
+    /// 把已有的文档 `document`（例如从编辑区以外移回来的日志）作为前台窗格的最后一个标签并设为
+    /// 当前标签，返回它的标签序号（从 0 起）。
+    pub fn insert_document(&mut self, document: Document) -> usize {
+        let index = self.insert_tab(document);
+        self.active = Some(index);
+        index
+    }
+
+    /// 接过另一个窗口交来的文档 `document`（由 [`Self::close_everywhere`] 取出）：重新编号，丢掉
+    /// 它在原窗口各窗格里的视图状态和语言服务器的同步状态，再按 [`Self::insert_document`] 放入。
+    ///
+    /// 文本、未保存的修改、撤销记录、光标和书签随文档保留。
+    pub fn adopt_document(&mut self, mut document: Document) -> usize {
+        document.id = self.allocate_id();
+        document.parked = document::Parked::default();
+        document.detach_all_lsp();
+        self.insert_document(document)
+    }
+
     /// 把新文档作为前台窗格的最后一个标签，沿用窗口的只读状态，返回它的标签序号（从 0 起）。
     fn insert_tab(&mut self, mut document: Document) -> usize {
         document.set_all_locked(self.all_locked);
+        document.set_align_columns(self.align_columns);
         document.claim_view(self.panes.focused);
         let index = self.panes.shown;
         self.documents.insert(index, document);
@@ -475,6 +591,16 @@ impl Editor {
         }
     }
 
+    /// 设置 CSV、TSV 是否按列对齐显示，之后打开的文档也一样；默认对齐。
+    ///
+    /// 关闭时按原文排布，仍按列着色，可以自动换行。
+    pub fn set_align_columns(&mut self, align: bool) {
+        self.align_columns = align;
+        for document in &mut self.documents {
+            document.set_align_columns(align);
+        }
+    }
+
     /// 新建一个未命名的空文档并切换到对应标签，返回标签序号（从 0 起）。
     pub fn new_untitled(&mut self) -> usize {
         let id = self.allocate_id();
@@ -485,25 +611,27 @@ impl Editor {
 
     /// 关闭第 `index` 个标签并返回其文档；`index` 越界时返回 `None`。
     ///
-    /// 关闭活动标签后，活动标签切换到右侧相邻的标签；右侧没有标签时切换到左侧。文档的书签
-    /// 存入 [`Self::bookmarks`]，折叠的块存入 [`Self::folds`]。
+    /// 关闭活动标签后返回打开它的来源标签（见 [`Self::set_tab_opener`]）；没有来源时切换到右侧
+    /// 相邻的标签，右侧没有时切换到左侧。文档的书签存入 [`Self::bookmarks`]，折叠的块存入
+    /// [`Self::folds`]。
     pub fn close(&mut self, index: usize) -> Option<Document> {
         if index >= self.panes.shown {
             return None;
         }
+        let id = self.documents[index].id;
+        let opener = self.panes.take_opener(self.panes.focused, id);
         self.panes.shown -= 1;
         // 其他窗格里还开着：只从前台窗格去掉，文档留着。
-        if self.panes.elsewhere(self.documents[index].id) {
+        let closed = if self.panes.elsewhere(id) {
             let mut document = self.documents.remove(index);
             document.forget_view(self.panes.focused);
             self.documents.push(document);
-            self.after_close(index);
-            return None;
-        }
-
-        let document = self.forget(index);
-        self.after_close(index);
-        Some(document)
+            None
+        } else {
+            Some(self.forget(index))
+        };
+        self.after_close(index, opener);
+        closed
     }
 
     /// 关闭文档 `id`，不管它是哪些窗格的标签。其他窗格因此没有标签时连窗格一起去掉；前台窗格
@@ -541,13 +669,16 @@ impl Editor {
         document
     }
 
-    /// 前台窗格的第 `index` 个标签去掉以后，活动标签换到右侧相邻的，右侧没有时换到左侧。
-    fn after_close(&mut self, index: usize) {
+    /// 前台窗格的第 `index` 个标签去掉以后调整活动标签：去掉的是活动标签时换到来源标签
+    /// `opener`，没有来源时换到右侧相邻的，右侧没有时换到左侧。
+    fn after_close(&mut self, index: usize, opener: Option<DocumentId>) {
         let shown = self.panes.shown;
         self.active = match self.active {
             _ if shown == 0 => None,
             Some(active) if active > index => Some(active - 1),
-            Some(active) if active == index => Some(index.min(shown - 1)),
+            Some(active) if active == index => opener
+                .and_then(|id| self.tabs().iter().position(|d| d.id == id))
+                .or(Some(index.min(shown - 1))),
             other => other,
         };
     }
@@ -574,15 +705,22 @@ impl Editor {
 
     /// 同步磁盘上 `from` 到 `to` 的改名（文件或目录）。
     ///
-    /// 路径位于 `from` 之下的已打开文档，以及未打开文件的书签，都改用 `to` 之下的新路径。
+    /// 路径位于 `from` 之下的已打开文档，以及未打开文件的书签，都改用 `to` 之下的新路径；
+    /// 文档在文件树中的写法（[`Document::opened_path`]）位于 `from` 之下时同样改用新路径。
     pub fn moved(&mut self, from: &Path, to: &Path) {
-        // 文件树中的路径不解析符号链接，已打开文档的路径是解析后的规范路径（例如 `docs` 是
-        // 符号链接时，文档路径位于链接目标目录内）。因此把 `from`、`to` 都规范化之后再做前缀比较。
-        // `from` 在磁盘上已不存在，`canonical_path` 会改为规范化 `from` 所在的目录。
-        let (from, to) = (canonical_path(from), canonical_path(to));
+        // `opened_path` 是文件树中的写法，直接与 `from`、`to` 比较。
+        let (tree_from, tree_to) = (from, to);
+        // 文件树中的路径不解析符号链接，已打开文档的路径是 `document_path` 的写法（例如 `docs`
+        // 是符号链接时，文档路径位于链接目标目录内）；两者换成同一写法后再做前缀比较。`from` 在
+        // 磁盘上已不存在，`canonical_path` 会改为规范化 `from` 所在的目录。
+        let (from, to) = (self.document_path(from), self.document_path(to));
         for doc in &mut self.documents {
             if let Some(path) = doc.path.as_deref().and_then(|p| rebase(p, &from, &to)) {
                 doc.moved_to(path);
+            }
+            let opened = doc.opened_path.as_deref();
+            if let Some(path) = opened.and_then(|p| rebase(p, tree_from, tree_to)) {
+                doc.opened_path = (doc.path.as_ref() != Some(&path)).then_some(path);
             }
         }
         let moved: Vec<(PathBuf, PathBuf)> = self
@@ -652,7 +790,22 @@ impl Editor {
         Ok(())
     }
 
-    fn allocate_id(&mut self) -> DocumentId {
+    /// 同 [`Editor::open_folder`]，但不在调用的线程上读目录（见 [`Workspace::open_later`]）：
+    /// 文件树先是空的，由调用方把待读的目录交给后台。
+    ///
+    /// # Errors
+    ///
+    /// 目录不存在时返回 `std::io::Error`。
+    pub fn open_folder_later(&mut self, path: &Path) -> std::io::Result<()> {
+        self.workspace = Some(Workspace::open_later(path)?);
+        self.bookmarks.clear();
+        self.folds.clear();
+        Ok(())
+    }
+
+    /// 分配一个新的文档编号。暂时不在标签中的文档（调用方另外保存，之后经
+    /// [`Self::insert_document`] 放回）同样用它编号，与各标签的编号不重复。
+    pub fn allocate_id(&mut self) -> DocumentId {
         self.next_id += 1;
         DocumentId(self.next_id)
     }
@@ -718,6 +871,8 @@ pub struct LoadJob {
     hex: bool,
     /// 用户选的编码；有时按它解码。
     encoding: Option<Encoding>,
+    /// 文件不存在时是否成为新文件（见 [`Editor::open_tab_or_new`]）。
+    new: bool,
     progress: ReadProgress,
 }
 
@@ -747,6 +902,7 @@ impl LoadJob {
             id: self.id,
             path: self.path,
             encoding: self.encoding,
+            new: self.new,
         }
     }
 }
@@ -757,35 +913,62 @@ pub struct LoadedFile {
     path: PathBuf,
     opened: Opened,
     encoding: Option<Encoding>,
+    /// 文件不存在时是否成为新文件（见 [`Editor::open_tab_or_new`]）。
+    new: bool,
+}
+
+impl LoadedFile {
+    /// 读到的文件已不存在时返回它的路径：调用方据此清理别处记着的这个文件。
+    pub fn missing(&self) -> Option<&Path> {
+        self.opened.missing().then_some(self.path.as_path())
+    }
+
+    /// 文件不存在、换入后成为新文件（见 [`Editor::open_tab_or_new`]）。
+    pub fn new_file(&self) -> bool {
+        self.new && self.opened.creatable()
+    }
 }
 
 /// 用新建的文档 `fresh` 替换 `slot`，并让 `revision` 在原有值上继续递增。
 ///
 /// `fresh` 与 `slot` 使用相同的 `DocumentId`。界面层按（`DocumentId`，`revision`）缓存查找
 /// 结果、粘滞滚动、括号配对和后台解码的图片，因此新文档的 `revision` 必须大于旧文档的，
-/// 否则新内容会命中旧内容的缓存。用户设置的只读随标签保留。
+/// 否则新内容会命中旧内容的缓存。用户设置的只读、选择的语言、窗口的列对齐设置随标签保留。
 fn replace_document(slot: &mut Document, mut fresh: Document) {
     fresh.revision += slot.revision + 1;
+    if fresh.path == slot.path {
+        fresh.opened_path = slot.opened_path.take();
+    }
+    if let Some(language) = slot.chosen_language() {
+        fresh.choose_language(language);
+    }
     if let (Some(old), Some(new)) = (slot.diff.as_deref(), fresh.diff.as_deref_mut()) {
         new.keep_blame(old);
     }
     fresh.set_locked(slot.is_locked());
     fresh.set_all_locked(slot.all_locked());
+    fresh.set_align_columns(slot.aligns_columns());
     fresh.adopt_parked(slot);
     *slot = fresh;
 }
 
-/// 返回用于显示的名称：路径的最后一段；没有最后一段（如根目录）时返回整个路径。
-pub fn display_name(path: &Path) -> Cow<'_, str> {
-    // 远端路径：名字按远端的写法显示，根目录显示为 `目标:/`。
+/// 返回路径的最后一段（文件名或目录名），远端路径按远端的写法；没有最后一段（如根目录）时
+/// 返回 `None`。
+pub fn file_name(path: &Path) -> Option<Cow<'_, str>> {
     if let Some(remote) = winc_backend::locate(path) {
-        return match remote.name() {
-            [] => winc_backend::display(path).unwrap_or_default().into(),
-            name => String::from_utf8_lossy(name).into_owned().into(),
-        };
+        let name = remote.name();
+        return (!name.is_empty()).then(|| String::from_utf8_lossy(name).into_owned().into());
     }
-    path.file_name()
-        .map_or_else(|| path.to_string_lossy(), |n| n.to_string_lossy())
+    path.file_name().map(|name| name.to_string_lossy())
+}
+
+/// 返回用于显示的名称：路径的最后一段（见 [`file_name`]）；没有最后一段时返回整个路径，
+/// 远端的根目录显示为 `目标:/`。
+pub fn display_name(path: &Path) -> Cow<'_, str> {
+    file_name(path).unwrap_or_else(|| match winc_backend::locate(path) {
+        Some(_) => winc_backend::display(path).unwrap_or_default().into(),
+        None => path.to_string_lossy(),
+    })
 }
 
 /// 返回用于显示的路径。
@@ -807,6 +990,56 @@ pub fn display_path(path: &Path, root: Option<&Path>) -> String {
     }
 
     path.display().to_string()
+}
+
+/// 返回 `path` 打开时记录的写法：绝对路径，按字面消去 `.` 和 `..`，不解开符号链接。
+///
+/// 相对路径相对于进程的当前目录；远端主机上的路径原样返回。不访问文件系统。
+pub fn given_path(path: &Path) -> PathBuf {
+    if winc_backend::is_remote(path) {
+        return path.to_path_buf();
+    }
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => _ = out.pop(),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// 把真实路径 `path` 换成目录 `given`（真实路径为 `real`）的写法；换不了时返回 `None`。
+///
+/// `path` 在 `real` 下时直接换前缀。否则取 `given` 与 `real` 末尾相同的各段之前的部分作为链接
+/// 两端（`/var/x` 与 `/private/var/x` 是 `/var` 与 `/private/var`），换前缀后解开符号链接仍是
+/// `path` 才采用：链接也可能只指向 `real` 本身，不涉及它的上级。
+pub fn respell(path: &Path, given: &Path, real: &Path) -> Option<PathBuf> {
+    let join = |base: &Path, rest: &Path| match rest.as_os_str().is_empty() {
+        true => base.to_path_buf(),
+        false => base.join(rest),
+    };
+    if let Ok(rest) = path.strip_prefix(real) {
+        return Some(join(given, rest));
+    }
+    let (mut link, mut target) = (given, real);
+    while link.file_name().is_some() && link.file_name() == target.file_name() {
+        (link, target) = (link.parent()?, target.parent()?);
+    }
+    let candidate = join(link, path.strip_prefix(target).ok()?);
+    let same = winc_config::files::canonicalize(&candidate).is_ok_and(|c| c == path);
+    same.then_some(candidate)
+}
+
+/// `a` 与 `b` 是否为同一个目录：写法相同，或解开符号链接后相同。
+///
+/// 写法不同时访问文件系统；任一路径无法规范化时按不同处理。
+pub fn same_folder(a: &Path, b: &Path) -> bool {
+    a == b
+        || winc_config::files::canonicalize(a)
+            .is_ok_and(|a| winc_config::files::canonicalize(b).is_ok_and(|b| a == b))
 }
 
 /// 返回规范化后的绝对路径，解析符号链接（例如 macOS 上 `/var` 解析为 `/private/var`）。

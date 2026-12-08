@@ -2,8 +2,9 @@
 //!
 //! 认这几种写法：`路径:行:列`、`路径:行`（`rustc` 的 `--> src/x.rs:3:5`，`gcc`、`grep` 的
 //! `文件:行:列`）、`路径(行,列)`（`tsc`、`msbuild`）、`File "路径", line 行`（Python 调用栈）。
-//! 路径里至少要有一个 `/` 或 `.`，避免把时间（`12:30:45`）、`localhost:8080` 当成文件；文件是否
-//! 存在由调用方按命令运行时的目录查，链接还认不带行号的路径。
+//! Windows 的盘符路径（`D:\work\a.rs:3`）连同盘符一起认。路径里至少要有一个 `/`、`\` 或 `.`，
+//! 避免把时间（`12:30:45`）、`localhost:8080` 当成文件；文件是否存在由调用方按命令运行时的目录
+//! 查，链接还认不带行号的路径。
 
 use winc_pty::protocol::Line;
 use winc_pty::width::cells as char_cells;
@@ -23,7 +24,7 @@ pub(crate) struct Location {
     pub col: Option<usize>,
 }
 
-/// 路径里可以有的字符（不含空格：带空格的路径认不出来，宁可漏掉也不乱认）。
+/// 路径里可以有的字符（不含空格：带空格的路径无法识别，宁可漏掉也不乱认）。
 fn path_char(c: char) -> bool {
     c.is_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '~' | '+' | '@' | '\\')
 }
@@ -59,7 +60,11 @@ pub(crate) fn locations(line: &Line, bare: bool) -> Vec<Location> {
             continue;
         }
         let start = i;
-        let mut end = i;
+        // 盘符后的冒号属于绝对路径，后续冒号才是行列号的分隔符。
+        let drive = text.get(i).is_some_and(char::is_ascii_alphabetic)
+            && text.get(i + 1) == Some(&':')
+            && matches!(text.get(i + 2), Some('/' | '\\'));
+        let mut end = i + if drive { 2 } else { 0 };
         while end < text.len() && path_char(text[end]) {
             end += 1;
         }
@@ -67,8 +72,8 @@ pub(crate) fn locations(line: &Line, bare: bool) -> Vec<Location> {
         let path_end = trim_dots(&text, start, end);
         let path: String = text[start..path_end].iter().collect();
         if path_end == end
-            && (path.contains('/') || path.contains('.'))
-            && !path.ends_with('/')
+            && (path.contains('/') || path.contains('\\') || path.contains('.'))
+            && !path.ends_with(['/', '\\'])
             && let Some((line_no, col_no, stop)) = position(&text, end)
         {
             out.push(Location {
@@ -81,7 +86,11 @@ pub(crate) fn locations(line: &Line, bare: bool) -> Vec<Location> {
             i = stop;
             continue;
         }
-        if bare && (path.contains('/') || path.contains('.')) && path != "." && path != ".." {
+        if bare
+            && (path.contains('/') || path.contains('\\') || path.contains('.'))
+            && path != "."
+            && path != ".."
+        {
             out.push(Location {
                 start: col_of(start),
                 end: col_of(path_end),
@@ -92,7 +101,7 @@ pub(crate) fn locations(line: &Line, bare: bool) -> Vec<Location> {
         }
         i = end;
     }
-    // 扫出来的本来就按位置排好；Python 的按位置插进去，同一处（不带行号的路径）换成它。
+    // 扫出来的原本就按位置排好；Python 的按位置插进去，同一处（不带行号的路径）换成它。
     for found in python(&text, &col_of) {
         let at = out.partition_point(|l| l.start < found.start);
         match out.get_mut(at) {
@@ -197,7 +206,7 @@ fn trim_dots(text: &[char], start: usize, mut end: usize) -> usize {
 /// 路径后面紧跟着的行号和列号：`:3:5`、`:3`、`(3,5)`、`(3)`。
 ///
 /// 返回（行，列，到哪里为止）。
-fn position(text: &[char], at: usize) -> Option<(usize, Option<usize>, usize)> {
+pub(super) fn position(text: &[char], at: usize) -> Option<(usize, Option<usize>, usize)> {
     let number = |from: usize| -> Option<(usize, usize)> {
         let digits = text[from.min(text.len())..]
             .iter()

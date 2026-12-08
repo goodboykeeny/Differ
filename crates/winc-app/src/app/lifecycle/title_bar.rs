@@ -1,6 +1,7 @@
 //! 应用自己绘制的标题栏（macOS 以外的平台，配置 `ui.titleBarStyle` 不是 `native` 时）：窗口
 //! 不要系统的边框和标题栏，顶栏右端放最小化、最大化（还原）、关闭三个按钮，顶栏空白处仍然可以
-//! 拖动窗口、双击最大化；窗口没有最大化时，四边和四角各留一条细边，按下拖动改变窗口大小。
+//! 拖动窗口、双击最大化；窗口没有最大化时，四边和四角各留一条细边，按下拖动改变窗口大小。全屏时
+//! 窗口占满屏幕：不显示窗口按钮，顶栏不拖动窗口，四边也不改变窗口大小。
 
 use winit::window::ResizeDirection;
 
@@ -53,16 +54,23 @@ impl App {
             !cfg!(target_os = "macos") && self.config.ui_native_title_bar != Some(true);
         if let Some(window) = &self.window.handle {
             window.set_decorations(!self.window.controls);
+            #[cfg(windows)]
+            crate::windows::keep_shadow(
+                window,
+                self.window.corners_supported,
+                self.window.controls,
+            );
         }
+        self.sync_window_corners();
     }
 
     /// 在顶栏右端放置窗口按钮，标签栏让出这一块；终端面板在右边时它的标签栏也让出。
     ///
-    /// 不由应用绘制标题栏时为空矩形。
+    /// 不由应用绘制标题栏或窗口全屏时为空矩形。
     pub(in crate::app) fn place_window_controls(&mut self) {
         let l = &mut self.layout;
         l.controls = Rect::default();
-        if !self.window.controls {
+        if !self.window.controls || self.window.fullscreen {
             return;
         }
         let top = ISLAND_MARGIN + (TOP_BAR - BUTTON) / 2.0;
@@ -74,7 +82,7 @@ impl App {
         }
     }
 
-    /// 每个窗口按钮的位置。
+    /// 每个窗口按钮的绘制位置。
     pub(crate) fn window_control_rects(&self) -> [(Rect, WindowControl); 3] {
         let c = self.layout.controls;
         std::array::from_fn(|i| {
@@ -83,17 +91,39 @@ impl App {
         })
     }
 
-    /// `(x, y)` 处的窗口按钮。
-    pub(in crate::app) fn window_control_at(&self, x: f32, y: f32) -> Option<WindowControl> {
-        if !self.layout.controls.contains(x, y) {
-            return None;
+    /// 每个窗口按钮的可点击范围。
+    ///
+    /// 窗口最大化时各按钮向上延伸到窗口顶部，关闭按钮另向右延伸到窗口右缘：指针移到屏幕右上角
+    /// 即可关闭窗口。
+    pub(in crate::app) fn window_control_areas(&self) -> [(Rect, WindowControl); 3] {
+        let mut areas = self.window_control_rects();
+        if self.window_maximized() {
+            let window = self.layout.window;
+            for (area, control) in &mut areas {
+                area.h = area.bottom() - window.y;
+                area.y = window.y;
+                if *control == WindowControl::Close {
+                    area.w = window.right() - area.x;
+                }
+            }
         }
-        crate::layout::hit(&self.window_control_rects(), x, y)
+        areas
     }
 
-    /// `(x, y)` 处可以拖动改变窗口大小的方向：只在应用绘制标题栏、窗口没有最大化时有。
+    /// `(x, y)` 处的窗口按钮。
+    pub(in crate::app) fn window_control_at(&self, x: f32, y: f32) -> Option<WindowControl> {
+        // 只有右上角可能命中，其他位置不查询窗口状态；不绘制窗口按钮时 `controls` 为空矩形。
+        let controls = self.layout.controls;
+        if controls.w <= 0.0 || x < controls.x || y >= controls.bottom() {
+            return None;
+        }
+        crate::layout::hit(&self.window_control_areas(), x, y)
+    }
+
+    /// `(x, y)` 处可以拖动改变窗口大小的方向：只在应用绘制标题栏、窗口没有最大化或全屏时有。
     pub(in crate::app) fn resize_edge_at(&self, x: f32, y: f32) -> Option<ResizeDirection> {
         if !self.window.controls
+            || self.window.fullscreen
             || self
                 .window
                 .handle

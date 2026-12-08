@@ -5,7 +5,7 @@
   <p>中文 · <a href="README_EN.md">English</a></p>
   <a href="https://github.com/goodboykeeny/Differ/releases"><img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey?style=flat-square" alt="Platform"></a>
   <a href="rust-toolchain.toml"><img src="https://img.shields.io/badge/built%20with-Rust-orange?style=flat-square&logo=rust" alt="Rust"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg?style=flat-square" alt="License"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg?style=flat-square" alt="License"></a>
 </div>
 
 ## 简介
@@ -99,4 +99,4 @@ Differ 基于 [Winc](https://github.com/DEEIX-AI/Winc) 编辑器开发，编辑�
 
 ## 授权条款
 
-[Apache License 2.0](LICENSE)，版权和第三方声明见 [NOTICE](NOTICE)。
+[GPL-3.0-or-later](LICENSE)，版权和第三方声明见 [NOTICE](NOTICE)。

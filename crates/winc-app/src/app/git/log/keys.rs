@@ -7,23 +7,26 @@ use crate::app::scroll::set_scroll_line;
 impl App {
     /// 处理日志标签有焦点时的按键。
     ///
-    /// `↑` `↓` 选择提交，`PageUp` `PageDown` 翻页，`Home` `End` 移到首尾，回车打开第一个改动文件
-    /// 的差异，`Tab` 进入详情中的文件列表（见 [`App::log_file_key`]）。`←` `→` 转到子提交、父提交
-    /// 是可改键的命令，见 [`App::go_to_log_relative`]。
+    /// `↑` `↓` 选择提交，`PageUp` `PageDown` 翻页，`Home` `End` 移到首尾，按住 `Shift` 时选中经过
+    /// 的一段提交；回车打开第一个改动文件的差异，`Tab` 进入详情中的文件列表（见
+    /// [`App::log_file_key`]）。`←` `→` 转到子提交、父提交是可改键的命令，见
+    /// [`App::go_to_log_relative`]。
     pub(in crate::app) fn log_key(&mut self, key: &Key) {
         if self.git.log.file.is_some() {
             self.log_file_key(key);
             return;
         }
         if *key == Key::Named(NamedKey::Tab) && !self.pointer.modifiers.shift_key() {
-            if let Some(&first) = self.log_file_order().first() {
+            if self.state.log_details.unwrap_or(true)
+                && let Some(&first) = self.log_file_order().first()
+            {
                 self.git.log.file = Some(first);
                 self.reveal_log_file(first);
                 self.request_redraw();
             }
             return;
         }
-        let Some(view) = self.editor.active().and_then(|d| d.log.as_deref()) else {
+        let Some(view) = self.log_view() else {
             return;
         };
         let count = view.commits.len();
@@ -35,15 +38,19 @@ impl App {
             .max(2.0) as usize
             - 1;
         let at = view.selected.unwrap_or(0);
+        let ranged = view.anchor.is_some();
         let row = match key {
             Key::Named(NamedKey::ArrowUp) => at.saturating_sub(1),
             Key::Named(NamedKey::ArrowDown) => (at + 1).min(count - 1),
             Key::Named(NamedKey::PageUp) => at.saturating_sub(page),
             Key::Named(NamedKey::PageDown) => (at + page).min(count - 1),
             Key::Named(NamedKey::Home) => 0,
-            // `Esc` 退出比较，详情区域恢复显示选中的提交。
+            // `Esc` 退出比较，详情区域恢复显示选中的提交；选中一段时只留下当前的提交。
             Key::Named(NamedKey::Escape) => {
                 self.clear_log_compare();
+                if ranged {
+                    self.select_log_row(at);
+                }
                 return;
             }
             Key::Named(NamedKey::End) => count - 1,
@@ -55,7 +62,29 @@ impl App {
             }
             _ => return,
         };
+        if self.pointer.modifiers.shift_key() {
+            self.clear_log_compare();
+            self.extend_log_selection(row);
+        } else {
+            // 离开选中的一段时，它的合并差异一起退出。
+            if ranged {
+                self.clear_log_compare();
+            }
+            self.browse_log_row(row);
+        }
+    }
+
+    /// 把选中的一段提交延伸到第 `row` 行：一端留在原来选中的提交（已选中一段时留在这一段的
+    /// 起点），另一端是 `row`，详情显示 `row` 的提交。
+    pub(in crate::app) fn extend_log_selection(&mut self, row: usize) {
+        let view = self.log_view();
+        let anchor = view.and_then(|v| v.anchor.or(v.selected));
         self.select_log_row(row);
+        if let Some(view) = self.log_doc_mut().and_then(|d| d.log.as_deref_mut()) {
+            view.anchor = anchor.filter(|&anchor| anchor != row);
+        }
+        self.compare_selected_range();
+        self.request_redraw();
     }
 
     /// 处理焦点位于详情文件列表时的按键。
@@ -94,8 +123,8 @@ impl App {
 
     /// 焦点在日志的提交列表上：不在详情的文件列表里，也没有在比较两个提交。
     pub(in crate::app) fn log_list_focused(&self) -> bool {
-        let view = self.editor.active().and_then(|d| d.log.as_deref());
-        self.focus == Focus::Editor
+        let view = self.log_view();
+        self.focus == self.log_focus()
             && self.git.log.file.is_none()
             && view.is_some_and(|v| v.compare.is_none())
     }
@@ -105,7 +134,7 @@ impl App {
     /// 合并提交转到第一个父提交。子提交有几个时，先取以它为第一个父提交的（同一条线上的），
     /// 再取列表里离它最近的。
     pub(in crate::app) fn go_to_log_relative(&mut self, parent: bool) {
-        let Some(view) = self.editor.active().and_then(|d| d.log.as_deref()) else {
+        let Some(view) = self.log_view() else {
             return;
         };
         let Some(at) = view.selected else {
@@ -128,14 +157,13 @@ impl App {
             }
             nearest
         };
-        let missing = match (parent, commit.parents.is_empty()) {
-            (true, true) => t!("git-log-no-parent"),
-            (true, false) => t!("git-log-parent-not-loaded"),
-            (false, _) => t!("git-log-no-child"),
-        };
-        match row {
-            Some(row) => self.jump_log_row(row),
-            None => self.flash(missing),
+        // 父提交尚未读取到时继续读取；子提交按 `--date-order` 排在前面，总在已读取的部分里。
+        let first_parent = parent.then(|| commit.parents.first().cloned()).flatten();
+        match (row, first_parent) {
+            (Some(row), _) => self.jump_log_row(row),
+            (None, Some(oid)) => self.seek_log(SeekGoal::Parent(oid), LOG_SEEK_LIMIT),
+            (None, None) if parent => self.flash(t!("git-log-no-parent")),
+            (None, None) => self.flash(t!("git-log-no-child")),
         }
     }
 
@@ -147,7 +175,7 @@ impl App {
         let visible = ((self.log_parts().list.h - self.log_list_top()) / self.fonts.line_height)
             .floor()
             .max(1.0) as f64;
-        let Some((from, shown)) = self.editor.active().and_then(|d| {
+        let Some((from, shown)) = self.log_doc().and_then(|d| {
             let view = d.log.as_deref()?;
             let r = row as f64;
             let shown = r >= d.scroll_line && r + 1.0 <= d.scroll_line + visible;
@@ -157,8 +185,7 @@ impl App {
         };
         self.select_log_row(row);
         let to = self
-            .editor
-            .active()
+            .log_doc()
             .and_then(|d| d.log.as_deref()?.selected_oid().map(str::to_owned));
         if let Some(from) = from
             && to.as_deref() != Some(from.as_str())
@@ -169,9 +196,9 @@ impl App {
             }
             self.git.log.forward.clear();
         }
-        if !shown && let Some(doc) = self.editor.active_mut() {
+        if !shown && let Some(doc) = self.log_doc_mut() {
             set_scroll_line(doc, (row as f64 - (visible / 3.0).floor()).max(0.0));
-            self.clamp_scroll();
+            self.clamp_log_scroll();
         }
         self.request_redraw();
     }
@@ -181,7 +208,7 @@ impl App {
     /// 日志标签不是当前标签，或者没有可用的历史时返回 `false`，由编辑区处理后退、前进。
     /// 历史中的提交已不在列表中时（更换了筛选或刷新后消失）跳过该提交。
     pub(in crate::app) fn log_navigate(&mut self, forward: bool) -> bool {
-        if !self.log_active() {
+        if !self.log_focused() {
             return false;
         }
         loop {
@@ -193,7 +220,7 @@ impl App {
             let Some(oid) = popped else {
                 return false;
             };
-            let Some((row, current)) = self.editor.active().and_then(|d| {
+            let Some((row, current)) = self.log_doc().and_then(|d| {
                 let view = d.log.as_deref()?;
                 let row = view.commits.iter().position(|c| c.oid == oid)?;
                 Some((row, view.selected_oid().map(str::to_owned)))
@@ -208,7 +235,7 @@ impl App {
                 }
             }
             self.clear_log_compare();
-            self.focus = Focus::Editor;
+            self.focus = self.log_focus();
             self.select_log_row(row);
             return true;
         }

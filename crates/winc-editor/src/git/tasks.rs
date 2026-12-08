@@ -317,7 +317,7 @@ impl Git {
                 .and_then(|start| branch_ref(&start, &branch, &refs, &remotes))
                 .or_else(|| branch_ref(&self.upstream(root, cancel)?, &branch, &refs, &remotes));
             if let Some((name, full)) = source
-                && let Some(oid) = self.merge_base(root, &full, cancel)
+                && let Some(oid) = self.task_merge_base(root, &full, cancel)
             {
                 return Some((name, oid));
             }
@@ -338,7 +338,7 @@ impl Git {
         let mut best: Option<(usize, String, String)> = None;
         let mut counted: BTreeMap<String, usize> = BTreeMap::new();
         for (name, full) in candidates {
-            let Some(oid) = self.merge_base(root, &full, cancel) else {
+            let Some(oid) = self.task_merge_base(root, &full, cancel) else {
                 continue;
             };
             let ahead = match counted.get(&oid) {
@@ -361,7 +361,7 @@ impl Git {
     }
 
     /// `HEAD` 与 `rev` 的合并基；没有共同的提交时为 `None`。
-    fn merge_base(&self, root: &Path, rev: &str, cancel: &Cancel) -> Option<String> {
+    fn task_merge_base(&self, root: &Path, rev: &str, cancel: &Cancel) -> Option<String> {
         let mut command = self.command(root);
         command.args(["merge-base", "HEAD"]).arg(rev);
         let stdout = self.run(&mut command, STATUS_TIMEOUT, cancel).ok()?;

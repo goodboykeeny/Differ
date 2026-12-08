@@ -10,6 +10,31 @@ fn line(text: &str) -> Line {
     }
 }
 
+#[test]
+fn multiple_open_requests_are_forwarded_in_order() {
+    let first = Event::Open {
+        path: b"/src/a.rs".to_vec(),
+        directory: false,
+        line: 5,
+        col: 2,
+    };
+    let second = Event::Open {
+        path: b"/src/b.rs".to_vec(),
+        directory: false,
+        line: 0,
+        col: 0,
+    };
+    assert_eq!(
+        coalesce(vec![
+            Event::Bell,
+            first.clone(),
+            second.clone(),
+            Event::Bell
+        ]),
+        [first, second, Event::Bell]
+    );
+}
+
 /// 分条按行数累加字节数，行号跟着走，`more` 只在最后一段为 `false`。
 #[test]
 fn a_long_history_reply_is_split_without_losing_lines() {
@@ -156,6 +181,7 @@ fn the_shell_environment_drops_the_outer_session_and_declares_utf8() {
         pair("TERM", "screen"),
         pair("WINC_NONCE", "x"),
         pair("WINC_PROMPT", "0"),
+        pair("WINC_TERMINAL", "/tmp/winc-app.sock"),
         pair("SSH_AUTH_SOCK", "/tmp/agent"),
     ]);
     let get = |key: &str| lookup(&env, key.as_bytes());
@@ -172,15 +198,15 @@ fn the_shell_environment_drops_the_outer_session_and_declares_utf8() {
     assert_eq!(get("PATH"), Some(&b"/bin"[..]));
     assert_eq!(get("SSH_AUTH_SOCK"), Some(&b"/tmp/agent"[..]));
     assert_eq!(get("WINC_PROMPT"), Some(&b"0"[..]));
+    assert_eq!(get("WINC_TERMINAL"), Some(&b"/tmp/winc-app.sock"[..]));
     assert_eq!(get("TERM"), Some(&b"xterm-256color"[..]));
-    let utf8: Option<&[u8]> = if cfg!(target_os = "macos") {
-        Some(b"UTF-8")
-    } else if cfg!(unix) {
-        Some(b"C.UTF-8")
+    // Windows 上也补。
+    let utf8: &[u8] = if cfg!(target_os = "macos") {
+        b"UTF-8"
     } else {
-        None
+        b"C.UTF-8"
     };
-    assert_eq!(get("LC_CTYPE"), utf8);
+    assert_eq!(get("LC_CTYPE"), Some(utf8));
 
     // 已有区域设置时不改。
     let env = environment(vec![pair("LANG", "zh_CN.UTF-8")]);

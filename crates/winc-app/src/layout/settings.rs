@@ -4,260 +4,39 @@ use super::*;
 
 use std::borrow::Cow;
 
+use winc_config::AutoPair;
 use winc_i18n::t;
 
 mod about;
+mod choices;
 mod controls;
 mod keys;
+mod nav;
+mod pages;
 
 pub use about::*;
+pub use choices::*;
 pub use controls::*;
 pub use keys::*;
+pub use pages::*;
 
-/// 设置的一个分类，对应左侧分类栏中的一项和右侧的一页。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum SettingsPage {
-    /// 外观：主题、界面字体和字号。
-    #[default]
-    Appearance,
-    /// 编辑器：编辑区字体和字号、Tab 宽度、保存与滚动相关的选项。
-    Editor,
-    /// 格式化：保存时的格式化和修复，以及各语言的工具命令。
-    Format,
-    /// Git：Git 模块的选项；模块关闭时不列出。
-    Git,
-    /// 终端：默认 shell、面板位置、字体、字号、字重和终端行为。
-    Terminal,
-    /// 模块：可选模块的开关。
-    Modules,
-    /// 快捷键：只列出键位，不含设置项，整页由 [`KeysLayout`] 单独布局。
-    Keys,
-    /// 关于：版本和应用内更新。
-    About,
-}
-
-/// 各可选模块是否开启：决定分类栏列出哪些页。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Modules {
-    pub git: bool,
-    pub terminal: bool,
-}
-
-impl SettingsPage {
-    /// 全部分类，顺序与分类栏从上到下的顺序一致。
-    pub const ALL: [SettingsPage; 8] = [
-        SettingsPage::Appearance,
-        SettingsPage::Editor,
-        SettingsPage::Format,
-        SettingsPage::Git,
-        SettingsPage::Terminal,
-        SettingsPage::Modules,
-        SettingsPage::Keys,
-        SettingsPage::About,
-    ];
-
-    /// 返回分类栏列出的分类，顺序同 [`Self::ALL`]；模块关闭时不列出它的那一页。
-    pub fn listed(modules: Modules) -> impl Iterator<Item = SettingsPage> {
-        Self::ALL.into_iter().filter(move |&page| match page {
-            SettingsPage::Git => modules.git,
-            SettingsPage::Terminal => modules.terminal,
-            _ => true,
-        })
-    }
-
-    /// 返回分类的标题。
-    pub fn title(self) -> &'static str {
-        match self {
-            SettingsPage::Appearance => t!("settings-page-appearance"),
-            SettingsPage::Editor => t!("settings-page-editor"),
-            SettingsPage::Format => t!("settings-page-format"),
-            SettingsPage::Git => t!("settings-page-git"),
-            SettingsPage::Terminal => t!("settings-page-terminal"),
-            SettingsPage::Modules => t!("settings-page-modules"),
-            SettingsPage::Keys => t!("settings-page-keys"),
-            SettingsPage::About => t!("settings-page-about"),
-        }
-    }
-
-    /// 返回这一页的各组设置项，组内的项从上到下排列。
-    ///
-    /// 格式化页中每种语言占一行，`languages` 是要列出的语言。
-    pub fn sections(self, languages: &ToolLanguages) -> Vec<Section> {
-        let plain = |items: Vec<Setting>| Section { title: None, items };
-        match self {
-            SettingsPage::Appearance => {
-                // 系统标题栏只在其他平台列出：macOS 上标题栏总是和内容融为一体。平滑滚动只在
-                // macOS 上列出：其他平台上滚轮本来就一格一格立即滚动。
-                let mut window = vec![Setting::StatusBar, Setting::Animations];
-                if cfg!(target_os = "macos") {
-                    window.push(Setting::SmoothScrolling);
-                }
-                window.push(Setting::RestoreWindow);
-                if !cfg!(target_os = "macos") {
-                    window.push(Setting::SystemTitleBar);
-                }
-                vec![
-                    plain(vec![Setting::Theme, Setting::Language, Setting::Zoom]),
-                    plain(vec![Setting::UiFont, Setting::UiSize, Setting::FontWeight]),
-                    plain(window),
-                    plain(vec![
-                        Setting::BackgroundImage,
-                        Setting::BackgroundFit,
-                        Setting::BackgroundOpacity,
-                    ]),
-                    Section {
-                        title: Some(t!("settings-light-theme")),
-                        items: vec![Setting::LightTheme],
-                    },
-                    Section {
-                        title: Some(t!("settings-dark-theme")),
-                        items: vec![Setting::DarkTheme],
-                    },
-                ]
-            }
-            SettingsPage::Editor => vec![
-                plain(vec![
-                    Setting::EditorFont,
-                    Setting::EditorSize,
-                    Setting::TabWidth,
-                ]),
-                plain(vec![
-                    Setting::LineNumbers,
-                    Setting::WordWrap,
-                    Setting::WholeLines,
-                    Setting::Minimap,
-                    Setting::StickyScroll,
-                    Setting::RenderWhitespace,
-                ]),
-                plain(vec![
-                    Setting::AutoSave,
-                    Setting::HotExit,
-                    Setting::ConfirmClose,
-                    Setting::RestoreFolder,
-                    Setting::DropFolder,
-                    Setting::PreviewOnClick,
-                ]),
-                plain(vec![Setting::Outline, Setting::CompactFolders]),
-                plain(vec![
-                    Setting::RemoteImages,
-                    Setting::TextWidth,
-                    Setting::MarkdownLineNumbers,
-                    Setting::MarkdownShortcuts,
-                    Setting::MarkdownFocus,
-                    Setting::MarkdownTypewriter,
-                    Setting::MarkdownSelectionToolbar,
-                ]),
-                plain(vec![
-                    Setting::VimMode,
-                    Setting::VimClipboard,
-                    Setting::VimRelativeNumber,
-                    Setting::VimYankHighlight,
-                ]),
-            ],
-            SettingsPage::Terminal => {
-                let mut behavior =
-                    vec![Setting::TerminalCopyOnSelect, Setting::TerminalConfirmClose];
-                // 其他平台的 Alt 一律视为 Meta，不列出该项。
-                if cfg!(target_os = "macos") {
-                    behavior.push(Setting::TerminalOptionAsMeta);
-                }
-                vec![
-                    plain(vec![
-                        Setting::TerminalShell,
-                        Setting::TerminalPrompt,
-                        Setting::TerminalShellIntegration,
-                        Setting::TerminalApplicationPriority,
-                    ]),
-                    plain(vec![
-                        Setting::TerminalPosition,
-                        Setting::TerminalTabPosition,
-                        Setting::TerminalFont,
-                        Setting::TerminalSize,
-                        Setting::TerminalFontWeight,
-                    ]),
-                    plain(behavior),
-                ]
-            }
-            SettingsPage::Git => vec![
-                plain(vec![Setting::GitPath, Setting::GitOpenWorktree]),
-                plain(vec![Setting::GitStagingArea, Setting::GitTree]),
-                plain(vec![Setting::DiffInline, Setting::GitInlineBlame]),
-                plain(vec![
-                    Setting::GitPullMode,
-                    Setting::GitConfirmPush,
-                    Setting::GitRememberCredentials,
-                    Setting::GitAutoFetch,
-                ]),
-            ],
-            SettingsPage::Modules => vec![plain(vec![
-                Setting::GitModule,
-                Setting::TerminalModule,
-                Setting::RemoteModule,
-            ])],
-            SettingsPage::Format => {
-                let mut sections = vec![
-                    plain(vec![
-                        Setting::FormatOnSave,
-                        Setting::FixOnSave,
-                        Setting::SkipOnSave,
-                    ]),
-                    Section {
-                        title: Some(t!("settings-section-format-tools")),
-                        items: languages
-                            .format
-                            .iter()
-                            .map(|&id| Setting::FormatCommand(id))
-                            .chain([Setting::AddLanguage])
-                            .collect(),
-                    },
-                ];
-                // 没有列出的语言时只有「添加语言…」，直接跟在组标题下面。
-                sections.push(Section {
-                    title: Some(t!("settings-section-fix-tools")),
-                    items: languages
-                        .fix
-                        .iter()
-                        .map(|&id| Setting::FixCommand(id))
-                        .chain([Setting::AddFixLanguage])
-                        .collect(),
-                });
-                sections
-            }
-            SettingsPage::Keys => Vec::new(),
-            SettingsPage::About => vec![
-                plain(vec![Setting::Version]),
-                plain(vec![
-                    Setting::Updates,
-                    Setting::CheckUpdates,
-                    Setting::SystemProxy,
-                ]),
-                plain(vec![
-                    Setting::ReleaseNotes,
-                    Setting::Website,
-                    Setting::Repository,
-                    Setting::Community,
-                    Setting::License,
-                ]),
-            ],
-        }
-    }
-
-    /// 返回这一页的第一项；切换到这一页时选中第一项。
-    pub fn first(self) -> Setting {
-        match self {
-            SettingsPage::Keys => Setting::KeySearch,
-            page => page.sections(&ToolLanguages::default())[0].items[0],
-        }
-    }
-}
-
-/// 格式化页列出的语言（语言 id）：格式化工具一组，修复工具一组。
+/// 设置页中随状态列出的行：格式化页的各语言，Vim 分组下与快捷键冲突的键。
 #[derive(Debug, Clone, Default, PartialEq)]
-pub struct ToolLanguages {
+pub struct Listed {
     /// 「格式化工具」一组列出的语言 id。
     pub format: Vec<&'static str>,
+    /// Some 表示有待导入的主题，值表示已有同名用户主题。
+    pub theme_import: Option<bool>,
     /// 「修复工具」一组列出的语言 id。
     pub fix: Vec<&'static str>,
+    /// 「服务器」一组列出的各行：（语言 id，该语言的第几个服务器）。语言包括配置了命令的、内置
+    /// 服务器已安装的，以及在设置中加入的。
+    pub lsp: Vec<(&'static str, usize)>,
+    /// 「快捷键冲突」一组列出的键：与 `Ctrl` 组合、Vim 有命令、编辑区也有快捷键的字符；Vim 模式
+    /// 关闭时为空，不列出这一组。
+    pub vim_keys: Vec<char>,
+    /// 「请求头」一组列出的请求头名称，即 `ai.headers` 中的各项，按名称排列。
+    pub ai_headers: Vec<&'static str>,
 }
 
 /// 一页中的一组设置项，共用一块底色，可以带标题。
@@ -273,18 +52,26 @@ pub struct Section {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Setting {
     /// 主题。
-    #[default]
     Theme,
     /// 浅色外观时用的主题。
     LightTheme,
     /// 深色外观时用的主题。
     DarkTheme,
     /// 界面语言。
+    #[default]
     Language,
     /// 编辑区字体。
     EditorFont,
     /// 编辑区字号。
     EditorSize,
+    /// 编辑区行高与字号之比（`editor.lineHeight`）。
+    EditorLineHeight,
+    /// 编辑区字重（`editor.fontWeight`）。
+    EditorFontWeight,
+    /// 编辑区的连字（`editor.fontLigatures`）。
+    EditorLigatures,
+    /// 代码注释使用斜体（`editor.italicComments`）。
+    ItalicComments,
     /// Tab 宽度。
     TabWidth,
     /// 自动保存。
@@ -293,34 +80,85 @@ pub enum Setting {
     HotExit,
     /// 关闭窗口或退出前先确认。
     ConfirmClose,
+    /// macOS 上关闭最后一个窗口时退出应用（`editor.quitOnLastWindowClose`）。
+    QuitOnLastWindowClose,
+    /// 没有打开目录的窗口关闭最后一个标签后随之关闭（`editor.closeWhenEmpty`）。
+    CloseWhenEmpty,
     /// 启动时打开上次退出时打开的目录和标签。
     RestoreFolder,
+    /// 启动且无可恢复的内容时打开的页面（`editor.startupView`）。
+    StartupView,
+    /// 新建文件的默认语言（`editor.defaultLanguage`）。
+    DefaultLanguage,
+    /// 粘贴时按内容识别语言（`editor.detectLanguageOnPaste`）。
+    DetectLanguageOnPaste,
+    /// 拖动选中的文字来移动或复制（`editor.dragAndDrop`）。
+    DragAndDrop,
+    /// 某组括号或引号的自动配对开关。
+    AutoPair(AutoPair),
     /// 粘滞滚动：滚动时在编辑区顶部钉住当前所在的函数、类和标题。
     StickyScroll,
+    /// 编辑区光标的形状（`editor.cursorStyle`）。
+    CursorStyle,
+    /// 光标是否闪烁（`editor.cursorBlinking`）。
+    CursorBlinking,
+    /// 光标移动时滑到新位置的方式。
+    SmoothCaret,
     /// Vim 模式。
     VimMode,
     /// Vim 模式下无名寄存器与系统剪贴板的同步方式。
     VimClipboard,
+    /// Vim 模式下 `/`、`?` 使用查找条。
+    VimFindBar,
     /// Vim 模式下的相对行号。
     VimRelativeNumber,
     /// Vim 模式下复制之后高亮被复制的范围。
     VimYankHighlight,
+    /// 「快捷键冲突」一组中的一行：`Ctrl` 与这个字符的组合交给 Vim 还是编辑器
+    /// （`vim.handleKeys`）。
+    VimKey(char),
     /// 自动换行。
     WordWrap,
+    /// 长行参考线所在的列（`editor.rulers`）。
+    EditorRulers,
+    /// 在行尾标出换行符（`editor.renderLineEndings`）。
+    RenderLineEndings,
+    /// 在错误和警告所在行的行尾显示说明并为该行着色（`editor.inlineDiagnostics`）。
+    InlineDiagnostics,
+    /// CSV、TSV 按列对齐显示。
+    AlignColumns,
     /// 超长行显示全部内容（`wholeLines`）。
     WholeLines,
     /// 编辑区右侧的缩略图。
     Minimap,
-    /// 文件视图底部的大纲。
+    /// 在行号栏标出未保存的修改（`editor.markUnsavedChanges`）。
+    UnsavedChanges,
+    /// 大纲：当前文件的符号列表。
     Outline,
+    /// 大纲的位置：侧栏文件视图的底部，或编辑区右侧（`editor.outlinePosition`）。
+    OutlinePosition,
     /// 显示行号。
     LineNumbers,
     /// 差异单栏显示。
     DiffInline,
+    /// 差异中折叠较长的未更改内容。
+    DiffCollapse,
     /// 何时显示空格和制表符。
     RenderWhitespace,
+    /// 竖向括号对引导线（`editor.bracketPairGuides`）。
+    BracketGuides,
+    /// 横向括号对引导线（`editor.bracketPairGuidesHorizontal`）。
+    BracketGuidesHorizontal,
+    /// 用激活色高亮光标所在的括号对（`editor.highlightActiveBracketPair`）。
+    HighlightActiveBracketPair,
     /// 显示状态栏。
     StatusBar,
+    /// 编辑器的标签按文件名加宽，不截短文件名。
+    FullTabNames,
+    /// 双击编辑器的标签时关闭该标签（`editor.closeTabOnDoubleClick`）。
+    CloseTabOnDoubleClick,
+    /// 双击标签栏的空白处新建未命名文件（`editor.newFileOnDoubleClick`）。
+    NewFileOnDoubleClick,
     /// 记住窗口大小和位置。
     RestoreWindow,
     /// 播放界面的过渡动画。
@@ -335,14 +173,36 @@ pub enum Setting {
     BackgroundOpacity,
     /// 文件树把连续的单子目录合并显示为一行。
     CompactFolders,
+    /// 文件树的排序方式（`tree.sortOrder`）。
+    TreeSortOrder,
+    /// 鼠标停在文件树的文件上时显示大小和修改时间（`tree.showDetails`）。
+    TreeDetails,
+    /// 侧栏中放不下的名称悬停时是否展开（`ui.expandLongNames`）。
+    ExpandLongNames,
+    /// 文件树、快速打开和全局搜索排除的条目（`files.exclude`）。
+    FilesExclude,
+    /// 切换、打开文件时在文件树中定位该文件。
+    AutoReveal,
     /// 预览标签：在文件树中单击文件时在预览标签中打开。
     PreviewOnClick,
     /// Markdown 预览联网加载网址的图片。
     RemoteImages,
     /// Markdown 预览正文的最大宽度（`markdown.textWidth`）。
     TextWidth,
+    /// 分栏模式下预览所在的一侧。
+    SplitPreviewPosition,
+    /// Markdown 预览正文的字体（`markdown.font`）。
+    MarkdownFont,
+    /// Markdown 预览正文的字号（`markdown.size`）。
+    MarkdownSize,
     /// Markdown 预览显示行号（`markdown.lineNumbers`）。
     MarkdownLineNumbers,
+    /// Markdown 预览中段落里的单个换行按空格连接（`markdown.strictLineBreaks`）。
+    MarkdownStrictBreaks,
+    /// Markdown 预览左侧显示标题目录（`markdown.outline`）。
+    MarkdownOutline,
+    /// Markdown 预览显示块把手：拖动排序、在上下插入新块（`markdown.drag`）。
+    MarkdownDrag,
     /// Markdown 文件的源代码也使用写作快捷键（`markdown.shortcuts`）。
     MarkdownShortcuts,
     /// 编辑 Markdown 时淡化光标所在段落以外的文字（`markdown.focusMode`）。
@@ -351,10 +211,18 @@ pub enum Setting {
     MarkdownTypewriter,
     /// 选中文字后显示格式工具栏（`markdown.selectionToolbar`）。
     MarkdownSelectionToolbar,
+    /// 粘贴的图片保存到的目录，相对于 Markdown 文件（`markdown.imageFolder`）。
+    MarkdownImageFolder,
+    /// 粘贴的图片的文件名（`markdown.imageName`）。
+    MarkdownImageName,
+    /// 编译 LaTeX 的程序（`latex.path`）。
+    LatexPath,
+    /// 编辑 LaTeX 时淡化光标所在段落以外的文字（`latex.focusMode`）。
+    LatexFocus,
     /// 定时检查更新。
     CheckUpdates,
-    /// 联网的命令跟随系统的代理设置（`network.systemProxy`）。
-    SystemProxy,
+    /// 联网命令的代理方式和地址（`network.systemProxy`、`network.proxy`）。
+    Proxy,
     /// 「关于」页的版本号，只读。
     Version,
     /// 「关于」页的更新状态和「检查更新」按钮。
@@ -367,6 +235,8 @@ pub enum Setting {
     Repository,
     /// 「关于」页的社区群组（Telegram）链接。
     Community,
+    /// 「关于」页的赞助页链接。
+    Sponsor,
     /// 「关于」页的开源许可：许可证名称，链接到许可证全文。
     License,
     /// 界面字体。
@@ -379,6 +249,10 @@ pub enum Setting {
     Zoom,
     /// 用系统的标题栏和边框，而不是由应用在顶栏中绘制窗口按钮（macOS 以外的平台）。
     SystemTitleBar,
+    /// 保存时删除行尾空白（`files.trimTrailingWhitespace`）。
+    TrimTrailingWhitespace,
+    /// 保存时在文件末尾补换行（`files.insertFinalNewline`）。
+    InsertFinalNewline,
     /// 保存时格式化。
     FormatOnSave,
     /// 保存时修复问题。
@@ -387,12 +261,32 @@ pub enum Setting {
     SkipOnSave,
     /// 某种语言（语言 id）的格式化命令。
     FormatCommand(&'static str),
+    /// 为所有项目直接启动语言服务器，不再询问。
+    LspAutoStart,
+    /// 显示语言服务器的内联提示。
+    LspInlayHints,
+    /// 某种语言（语言 id）的第几个语言服务器（从 0 起，0 为主服务器）的命令。
+    LspCommand(&'static str, usize),
+    /// 语言服务器一组下面的「添加语言…」。
+    AddLspLanguage,
     /// 某种语言（语言 id）的修复命令。
     FixCommand(&'static str),
     /// 格式化工具一组下面的「添加语言…」。
     AddLanguage,
     /// 修复工具一组下面的「添加语言…」。
     AddFixLanguage,
+    /// 深色（`true`）或浅色主题列表下面的「新建主题」。
+    NewTheme(bool),
+    /// 选择 VS Code 配色来源。
+    ImportTheme,
+    /// 待导入主题的代码示例。
+    ThemePreview,
+    /// 保存为新的主题（同名时另存）。
+    SaveTheme,
+    /// 替换预览中已有的同名主题。
+    ReplaceTheme,
+    /// 放弃预览。
+    CancelTheme,
     /// 新建终端时运行的 shell（`terminal.shell`）。
     TerminalShell,
     /// 终端面板的位置：编辑区下方或右侧。
@@ -405,14 +299,26 @@ pub enum Setting {
     TerminalSize,
     /// 终端字重（`terminal.fontWeight`）。
     TerminalFontWeight,
+    /// 终端默认光标形状（`terminal.cursorStyle`）。
+    TerminalCursorStyle,
+    /// 终端默认光标是否闪烁（`terminal.cursorBlinking`）。
+    TerminalCursorBlinking,
     /// 终端中选中文字时自动复制。
     TerminalCopyOnSelect,
+    /// 在终端里右键单击的作用（`terminal.rightClick`）。
+    TerminalRightClick,
     /// 关闭仍有程序运行的终端标签前确认。
     TerminalConfirmClose,
+    /// 重新打开目录时终端先显示上次的输出（`terminal.restoreOutput`）。
+    TerminalRestoreOutput,
     /// 用户未设置提示符时使用 winc 的提示符。
     TerminalPrompt,
+    /// 内置终端中的 `git` 在本应用中编辑提交信息（`terminal.gitEditor`）。
+    TerminalGitEditor,
     /// 注入 shell 集成，按命令分块。
     TerminalShellIntegration,
+    /// 命令失败时标出输出指向的代码行（`terminal.markErrors`）。
+    TerminalMarkErrors,
     /// 暂停内容增强的快捷键，保留终端管理和复制、粘贴。
     TerminalApplicationPriority,
     /// 终端中用作 Meta 键的 ⌥（只在 macOS 上列出）。
@@ -423,26 +329,79 @@ pub enum Setting {
     GitConfirmPush,
     /// 允许记住 HTTP(S) 密码（`git.rememberCredentials`）。
     GitRememberCredentials,
+    /// 信任所有仓库的配置（`git.trustAllRepositories`）。
+    GitTrustAllRepositories,
     /// 光标所在行末尾的追溯提示（`git.inlineBlame`）。
     GitInlineBlame,
+    /// 提交视图中的提交历史（`git.commitHistory`）。
+    GitCommitHistory,
+    /// 提交视图中的增删行数（`git.lineCounts`）。
+    GitLineCounts,
     /// 定时在后台获取（`git.autoFetch`）。
     GitAutoFetch,
     /// 提交视图的更改列表按目录排成树；记在状态文件里，与「⋯」菜单中的是同一个开关。
     GitTree,
     /// 提交视图显示暂存区（`git.stagingArea`）；关闭时用勾选决定提交的内容。
     GitStagingArea,
+    /// 点击提交视图中的文件时在「未提交的更改」标签中查看（`git.combinedDiff`）；与差异标题栏
+    /// 和「未提交的更改」工具栏上的按钮是同一个开关。
+    GitCombinedDiff,
     /// 点击工作树时在哪个窗口打开它（`git.openWorktree`）。
     GitOpenWorktree,
+    /// 日志和文件历史显示在 Git 面板中还是编辑区的标签中（`git.logPlacement`）。
+    GitLogPlacement,
+    /// 在打开的目录下查找仓库的层数（`git.repositoryScanDepth`）。
+    GitScanDepth,
     /// 拉取、同步时合并还是变基（`git.pull`）。
     GitPullMode,
     /// 把目录拖进已打开目录的窗口时怎样处理（`dropFolder`）。
     DropFolder,
+    /// 「在文件中查找」打开在侧栏还是对话框中。
+    FindInFiles,
     /// `git` 程序的路径（`git.path`）；未设置时在 `PATH` 里查找。
     GitPath,
+    /// 是否在提交视图中用模型生成提交信息（`git.generateCommitMessage`）。
+    GitGenerateCommitMessage,
+    /// 模型服务的地址（`ai.baseUrl`）；未设置时使用协议的官方地址。
+    AiBaseUrl,
+    /// 模型服务的密钥（`ai.apiKey`）。
+    AiApiKey,
+    /// 模型服务的接口协议（`ai.protocol`）。
+    AiProtocol,
+    /// 调用的模型（`ai.model`）；未设置时无法调用模型。
+    AiModel,
+    /// 推理强度（`ai.reasoningEffort`）；未设置时使用模型的默认值。
+    AiReasoningEffort,
+    /// 生成提交信息的提示词：内置的，或配置目录中的自定义文件。
+    AiCommitPrompt,
+    /// 等待模型响应的最长时间（`ai.timeout`，秒）。
+    AiTimeout,
+    /// 验证模型服务的证书（`ai.verifyCertificate`）。
+    AiVerifyCertificate,
+    /// 「请求头」一组中名为该值的请求头（`ai.headers` 中的一项），右侧填写值。
+    AiHeader(&'static str),
+    /// 「请求头」一组末尾的「添加请求头…」：按「名称: 值」填写一项。
+    AddAiHeader,
     /// 终端模块的开关。
     TerminalModule,
     /// 远程模块的开关。
     RemoteModule,
+    /// 语言服务器模块的开关（`lsp.enabled`）。
+    LspModule,
+    /// 允许记住远程连接的 SSH 登录密码（`remote.rememberPasswords`）。
+    RemoteRememberPasswords,
+    /// 资源管理器的右键菜单（Windows），记在注册表里。
+    ExplorerMenu,
+    /// 把 Winc 列为各文件类型的候选程序（Windows 上由安装程序装在当前用户之下时）。
+    FileAssociations,
+    /// 把配置文件导出为一个文件。
+    ExportSettings,
+    /// 用导出的文件替换当前的配置。
+    ImportSettings,
+    /// 键位方案；只在搜索结果中作为一行列出，「快捷键」页顶部另有一份。
+    Keymap,
+    /// 搜索结果中名称或按键与搜索内容相符的命令：点击后在「快捷键」页中查看。
+    KeyMatches,
     /// 「快捷键」页顶部的搜索框。
     ///
     /// 该页没有设置项，选中这一项即表示停留在该页。
@@ -453,13 +412,18 @@ impl Setting {
     /// 名称或说明中是否含有 `query`；`query` 须已去掉首尾空白并转为小写，比较时不区分大小写。
     pub fn matches(self, query: &str) -> bool {
         let has = |text: &str| text.to_lowercase().contains(query);
-        has(self.label()) || self.description().is_some_and(|text| has(&text))
+        // 语言服务器的一行同样按内置服务器的名称查找。
+        let server = match self {
+            Setting::LspCommand(id, _) => winc_lsp::servers_for(id).any(|server| has(server.name)),
+            _ => false,
+        };
+        server || has(self.label()) || self.description().is_some_and(|text| has(&text))
     }
 
     /// 返回搜索 `query` 时列出的设置项，顺序与搜索结果中从上到下的顺序相同（见
     /// [`search_sections`]）；键盘上下移动按此顺序进行。
-    pub fn found(query: &str, languages: &ToolLanguages, modules: Modules) -> Vec<Setting> {
-        (search_sections(query, languages, modules).into_iter())
+    pub fn found(query: &str, listed: &Listed, modules: Modules) -> Vec<Setting> {
+        (search_sections(query, listed, modules).into_iter())
             .flat_map(|section| section.items)
             .collect()
     }
@@ -468,13 +432,13 @@ impl Setting {
     /// 每页从上到下。
     ///
     /// 键盘上下移动按此顺序进行，越过一页的首尾时切换到相邻页。
-    pub fn all(languages: &ToolLanguages, modules: Modules) -> Vec<Setting> {
+    pub fn all(listed: &Listed, modules: Modules) -> Vec<Setting> {
         SettingsPage::listed(modules)
             .flat_map(|page| match page {
                 // 「快捷键」页没有设置项，移动到该页即选中该页的搜索框。
                 SettingsPage::Keys => vec![Setting::KeySearch],
                 page => page
-                    .sections(languages)
+                    .sections(listed)
                     .into_iter()
                     .flat_map(|section| section.items)
                     .collect(),
@@ -482,96 +446,180 @@ impl Setting {
             .collect()
     }
 
-    /// 返回该设置项所在的页。
-    pub fn page(self) -> SettingsPage {
-        match self {
-            Setting::Theme
-            | Setting::Language
-            | Setting::LightTheme
-            | Setting::DarkTheme
-            | Setting::UiFont
-            | Setting::UiSize
-            | Setting::FontWeight
-            | Setting::Zoom
-            | Setting::SystemTitleBar
-            | Setting::StatusBar
-            | Setting::RestoreWindow
-            | Setting::Animations
-            | Setting::SmoothScrolling
-            | Setting::BackgroundImage
-            | Setting::BackgroundFit
-            | Setting::BackgroundOpacity => SettingsPage::Appearance,
-            Setting::EditorFont
-            | Setting::EditorSize
-            | Setting::TabWidth
-            | Setting::AutoSave
-            | Setting::HotExit
-            | Setting::ConfirmClose
-            | Setting::RestoreFolder
-            | Setting::DropFolder
-            | Setting::CompactFolders
-            | Setting::PreviewOnClick
-            | Setting::StickyScroll
-            | Setting::VimMode
-            | Setting::VimClipboard
-            | Setting::VimRelativeNumber
-            | Setting::VimYankHighlight
-            | Setting::WordWrap
-            | Setting::WholeLines
-            | Setting::Minimap
-            | Setting::Outline
-            | Setting::LineNumbers
-            | Setting::RenderWhitespace
-            | Setting::RemoteImages
-            | Setting::TextWidth
-            | Setting::MarkdownLineNumbers
-            | Setting::MarkdownShortcuts
-            | Setting::MarkdownFocus
-            | Setting::MarkdownTypewriter
-            | Setting::MarkdownSelectionToolbar => SettingsPage::Editor,
-            Setting::Version
-            | Setting::Updates
-            | Setting::CheckUpdates
-            | Setting::SystemProxy
-            | Setting::ReleaseNotes
-            | Setting::Website
-            | Setting::Repository
-            | Setting::Community
-            | Setting::License => SettingsPage::About,
-            Setting::FormatOnSave
-            | Setting::FixOnSave
-            | Setting::SkipOnSave
-            | Setting::FormatCommand(_)
-            | Setting::FixCommand(_)
-            | Setting::AddLanguage
-            | Setting::AddFixLanguage => SettingsPage::Format,
-            Setting::TerminalShell
-            | Setting::TerminalPosition
-            | Setting::TerminalTabPosition
-            | Setting::TerminalFont
-            | Setting::TerminalSize
-            | Setting::TerminalFontWeight
-            | Setting::TerminalCopyOnSelect
-            | Setting::TerminalConfirmClose
-            | Setting::TerminalPrompt
-            | Setting::TerminalShellIntegration
-            | Setting::TerminalApplicationPriority
-            | Setting::TerminalOptionAsMeta => SettingsPage::Terminal,
-            Setting::GitStagingArea
-            | Setting::GitOpenWorktree
-            | Setting::GitPullMode
-            | Setting::GitPath
-            | Setting::GitConfirmPush
-            | Setting::GitRememberCredentials
-            | Setting::GitInlineBlame
-            | Setting::GitAutoFetch
-            | Setting::GitTree
-            | Setting::DiffInline => SettingsPage::Git,
-            Setting::GitModule | Setting::TerminalModule | Setting::RemoteModule => {
-                SettingsPage::Modules
-            }
-            Setting::KeySearch => SettingsPage::Keys,
-        }
+    /// 返回该设置项在配置文件中的名字（节名加键名，如 `editor.size`）；不是配置文件中单独
+    /// 一项的（各语言的工具命令、记在状态文件里的、按钮和链接）为 `None`。
+    pub fn key(self) -> Option<&'static str> {
+        use Setting as S;
+        Some(match self {
+            S::Theme => "theme",
+            S::LightTheme => "lightTheme",
+            S::DarkTheme => "darkTheme",
+            S::Language => "language",
+            S::EditorFont => "editor.font",
+            S::EditorSize => "editor.size",
+            S::EditorLineHeight => "editor.lineHeight",
+            S::EditorFontWeight => "editor.fontWeight",
+            S::EditorLigatures => "editor.fontLigatures",
+            S::ItalicComments => "editor.italicComments",
+            S::TabWidth => "editor.tabWidth",
+            S::AutoSave => "editor.autoSave",
+            S::HotExit => "editor.hotExit",
+            S::ConfirmClose => "editor.confirmClose",
+            S::QuitOnLastWindowClose => "editor.quitOnLastWindowClose",
+            S::CloseWhenEmpty => "editor.closeWhenEmpty",
+            S::RestoreFolder => "editor.restoreFolder",
+            S::StartupView => "editor.startupView",
+            S::DefaultLanguage => "editor.defaultLanguage",
+            S::DetectLanguageOnPaste => "editor.detectLanguageOnPaste",
+            S::DragAndDrop => "editor.dragAndDrop",
+            S::AutoPair(pair) => pair.key(),
+            S::StickyScroll => "editor.stickyScroll",
+            S::CursorStyle => "editor.cursorStyle",
+            S::CursorBlinking => "editor.cursorBlinking",
+            S::SmoothCaret => "editor.smoothCaretMovement",
+            S::WordWrap => "editor.wordWrap",
+            S::EditorRulers => "editor.rulers",
+            S::AlignColumns => "editor.alignColumns",
+            S::WholeLines => "editor.wholeLines",
+            S::Minimap => "editor.minimap",
+            S::UnsavedChanges => "editor.markUnsavedChanges",
+            S::RenderLineEndings => "editor.renderLineEndings",
+            S::InlineDiagnostics => "editor.inlineDiagnostics",
+            S::Outline => "editor.outline",
+            S::OutlinePosition => "editor.outlinePosition",
+            S::LineNumbers => "editor.lineNumbers",
+            S::DiffInline => "editor.diffInline",
+            S::DiffCollapse => "editor.diffCollapseUnchanged",
+            S::RenderWhitespace => "editor.renderWhitespace",
+            S::BracketGuides => "editor.bracketPairGuides",
+            S::BracketGuidesHorizontal => "editor.bracketPairGuidesHorizontal",
+            S::HighlightActiveBracketPair => "editor.highlightActiveBracketPair",
+            S::StatusBar => "editor.statusBar",
+            S::FullTabNames => "editor.fullTabNames",
+            S::CloseTabOnDoubleClick => "editor.closeTabOnDoubleClick",
+            S::NewFileOnDoubleClick => "editor.newFileOnDoubleClick",
+            S::RestoreWindow => "editor.restoreWindow",
+            S::SmoothScrolling => "editor.smoothScrolling",
+            S::DropFolder => "editor.dropFolder",
+            S::FindInFiles => "editor.findInFiles",
+            S::VimMode => "vim.enabled",
+            S::VimClipboard => "vim.clipboard",
+            S::VimRelativeNumber => "vim.relativeNumber",
+            S::VimFindBar => "vim.findBar",
+            S::VimYankHighlight => "vim.yankHighlight",
+            S::UiFont => "ui.font",
+            S::UiSize => "ui.size",
+            S::FontWeight => "ui.fontWeight",
+            S::Zoom => "ui.zoom",
+            S::Animations => "ui.animations",
+            S::SystemTitleBar => "ui.titleBarStyle",
+            S::BackgroundImage => "ui.backgroundImage",
+            S::BackgroundFit => "ui.backgroundFit",
+            S::BackgroundOpacity => "ui.backgroundOpacity",
+            S::CompactFolders => "tree.compactFolders",
+            S::TreeSortOrder => "tree.sortOrder",
+            S::TreeDetails => "tree.showDetails",
+            S::ExpandLongNames => "ui.expandLongNames",
+            S::FilesExclude => "files.exclude",
+            S::AutoReveal => "tree.autoReveal",
+            S::PreviewOnClick => "tree.previewOnClick",
+            S::RemoteImages => "markdown.remoteImages",
+            S::TextWidth => "markdown.textWidth",
+            S::SplitPreviewPosition => "markdown.splitPreviewPosition",
+            S::MarkdownFont => "markdown.font",
+            S::MarkdownSize => "markdown.size",
+            S::MarkdownLineNumbers => "markdown.lineNumbers",
+            S::MarkdownStrictBreaks => "markdown.strictLineBreaks",
+            S::MarkdownOutline => "markdown.outline",
+            S::MarkdownDrag => "markdown.drag",
+            S::MarkdownShortcuts => "markdown.shortcuts",
+            S::MarkdownFocus => "markdown.focusMode",
+            S::MarkdownTypewriter => "markdown.typewriterMode",
+            S::MarkdownSelectionToolbar => "markdown.selectionToolbar",
+            S::MarkdownImageFolder => "markdown.imageFolder",
+            S::MarkdownImageName => "markdown.imageName",
+            S::LatexPath => "latex.path",
+            S::LatexFocus => "latex.focusMode",
+            S::CheckUpdates => "update.autoCheck",
+            S::Proxy => "network.proxy",
+            S::TrimTrailingWhitespace => "files.trimTrailingWhitespace",
+            S::InsertFinalNewline => "files.insertFinalNewline",
+            S::FormatOnSave => "format.onSave",
+            S::LspAutoStart => "lsp.autoStart",
+            S::LspInlayHints => "lsp.inlayHints",
+            S::FixOnSave => "format.fixOnSave",
+            S::SkipOnSave => "format.onSaveExclude",
+            S::TerminalShell => "terminal.shell",
+            S::TerminalPosition => "terminal.position",
+            S::TerminalTabPosition => "terminal.verticalTabs",
+            S::TerminalFont => "terminal.font",
+            S::TerminalSize => "terminal.size",
+            S::TerminalFontWeight => "terminal.fontWeight",
+            S::TerminalCursorStyle => "terminal.cursorStyle",
+            S::TerminalCursorBlinking => "terminal.cursorBlinking",
+            S::TerminalCopyOnSelect => "terminal.copyOnSelect",
+            S::TerminalRightClick => "terminal.rightClick",
+            S::TerminalConfirmClose => "terminal.confirmClose",
+            S::TerminalRestoreOutput => "terminal.restoreOutput",
+            S::TerminalPrompt => "terminal.prompt",
+            S::TerminalGitEditor => "terminal.gitEditor",
+            S::TerminalShellIntegration => "terminal.shellIntegration",
+            S::TerminalMarkErrors => "terminal.markErrors",
+            S::TerminalApplicationPriority => "terminal.applicationPriority",
+            S::TerminalOptionAsMeta => "terminal.optionAsMeta",
+            S::GitModule => "git.enabled",
+            S::GitConfirmPush => "git.confirmPush",
+            S::GitRememberCredentials => "git.rememberCredentials",
+            S::GitTrustAllRepositories => "git.trustAllRepositories",
+            S::GitInlineBlame => "git.inlineBlame",
+            S::GitCommitHistory => "git.commitHistory",
+            S::GitLineCounts => "git.lineCounts",
+            S::GitAutoFetch => "git.autoFetch",
+            S::GitStagingArea => "git.stagingArea",
+            S::GitCombinedDiff => "git.combinedDiff",
+            S::GitOpenWorktree => "git.openWorktree",
+            S::GitLogPlacement => "git.logPlacement",
+            S::GitScanDepth => "git.repositoryScanDepth",
+            S::GitPullMode => "git.pull",
+            S::GitPath => "git.path",
+            S::GitGenerateCommitMessage => "git.generateCommitMessage",
+            S::AiBaseUrl => "ai.baseUrl",
+            S::AiApiKey => "ai.apiKey",
+            S::AiProtocol => "ai.protocol",
+            S::AiModel => "ai.model",
+            S::AiReasoningEffort => "ai.reasoningEffort",
+            S::AiTimeout => "ai.timeout",
+            S::AiVerifyCertificate => "ai.verifyCertificate",
+            S::TerminalModule => "terminal.enabled",
+            S::RemoteModule => "remote.enabled",
+            S::LspModule => "lsp.enabled",
+            S::RemoteRememberPasswords => "remote.rememberPasswords",
+            S::GitTree
+            | S::FormatCommand(_)
+            | S::FixCommand(_)
+            | S::AddLanguage
+            | S::AddLspLanguage
+            | S::LspCommand(..) => return None,
+            // 各请求头合在 `ai.headers` 一项中，清空值即移除这一项。
+            S::AiHeader(_) | S::AddAiHeader => return None,
+            // 各键的归属合在 `vim.handleKeys` 一项中，逐键改写和恢复默认。
+            S::VimKey(_) => return None,
+            S::AddFixLanguage | S::Version | S::Updates | S::ReleaseNotes => return None,
+            S::Website | S::Repository | S::Community | S::Sponsor | S::License => return None,
+            S::KeySearch => return None,
+            S::Keymap
+            | S::KeyMatches
+            | S::NewTheme(_)
+            | S::ImportTheme
+            | S::ThemePreview
+            | S::SaveTheme
+            | S::ReplaceTheme
+            | S::CancelTheme => return None,
+            S::ExplorerMenu | S::FileAssociations => return None,
+            S::ExportSettings | S::ImportSettings => return None,
+            // 提示词保存在单独的文件中。
+            S::AiCommitPrompt => return None,
+        })
     }
 
     /// 返回设置项左侧显示的名称。
@@ -588,24 +636,52 @@ impl Setting {
             Setting::SystemTitleBar => t!("settings-system-title-bar"),
             Setting::EditorFont => t!("settings-editor-font"),
             Setting::EditorSize => t!("settings-editor-size"),
+            Setting::EditorLineHeight => t!("settings-editor-line-height"),
+            Setting::EditorFontWeight => t!("settings-editor-font-weight"),
+            Setting::EditorLigatures => t!("settings-editor-ligatures"),
+            Setting::ItalicComments => t!("settings-italic-comments"),
             Setting::TabWidth => t!("settings-tab-width"),
             Setting::AutoSave => t!("settings-auto-save"),
             Setting::HotExit => t!("settings-hot-exit"),
             Setting::ConfirmClose => t!("settings-confirm-close"),
+            Setting::QuitOnLastWindowClose => t!("settings-quit-on-last-window-close"),
+            Setting::CloseWhenEmpty => t!("settings-close-when-empty"),
             Setting::RestoreFolder => t!("settings-restore-folder"),
+            Setting::StartupView => t!("settings-startup-view"),
+            Setting::DefaultLanguage => t!("settings-default-language"),
+            Setting::DetectLanguageOnPaste => t!("settings-detect-language-on-paste"),
+            Setting::DragAndDrop => t!("settings-drag-and-drop"),
+            Setting::AutoPair(pair) => auto_pair_label(pair),
             Setting::DropFolder => t!("settings-drop-folder"),
+            Setting::FindInFiles => t!("settings-find-in-files"),
             Setting::StickyScroll => t!("settings-sticky-scroll"),
+            Setting::CursorStyle | Setting::TerminalCursorStyle => t!("settings-cursor-style"),
+            Setting::CursorBlinking => t!("settings-cursor-blinking"),
+            Setting::SmoothCaret => t!("settings-smooth-caret"),
             Setting::VimMode => t!("settings-vim-mode"),
             Setting::VimClipboard => t!("settings-vim-clipboard"),
             Setting::VimRelativeNumber => t!("settings-vim-relative-number"),
+            Setting::VimFindBar => t!("settings-vim-find-bar"),
             Setting::VimYankHighlight => t!("settings-vim-yank-highlight"),
             Setting::WordWrap => t!("settings-word-wrap"),
+            Setting::AlignColumns => t!("settings-align-columns"),
             Setting::WholeLines => t!("settings-whole-lines"),
             Setting::Minimap => t!("settings-minimap"),
+            Setting::UnsavedChanges => t!("settings-unsaved-changes"),
+            Setting::RenderLineEndings => t!("settings-render-line-endings"),
+            Setting::InlineDiagnostics => t!("settings-inline-diagnostics"),
             Setting::LineNumbers => t!("settings-line-numbers"),
             Setting::DiffInline => t!("settings-diff-inline"),
+            Setting::DiffCollapse => t!("settings-diff-collapse"),
             Setting::RenderWhitespace => t!("settings-render-whitespace"),
+            Setting::BracketGuides => t!("settings-bracket-guides"),
+            Setting::BracketGuidesHorizontal => t!("settings-bracket-guides-horizontal"),
+            Setting::HighlightActiveBracketPair => t!("settings-highlight-active-bracket-pair"),
+            Setting::EditorRulers => t!("settings-editor-rulers"),
             Setting::StatusBar => t!("settings-status-bar"),
+            Setting::FullTabNames => t!("settings-full-tab-names"),
+            Setting::CloseTabOnDoubleClick => t!("settings-close-tab-on-double-click"),
+            Setting::NewFileOnDoubleClick => t!("settings-new-file-on-double-click"),
             Setting::RestoreWindow => t!("settings-restore-window"),
             Setting::Animations => t!("settings-animations"),
             Setting::SmoothScrolling => t!("settings-smooth-scrolling"),
@@ -613,56 +689,115 @@ impl Setting {
             Setting::BackgroundFit => t!("settings-background-fit"),
             Setting::BackgroundOpacity => t!("settings-background-opacity"),
             Setting::Outline => t!("settings-outline"),
+            Setting::OutlinePosition => t!("settings-outline-position"),
             Setting::CompactFolders => t!("settings-compact-folders"),
+            Setting::TreeSortOrder => t!("settings-tree-sort-order"),
+            Setting::TreeDetails => t!("settings-tree-details"),
+            Setting::ExpandLongNames => t!("settings-expand-long-names"),
+            Setting::FilesExclude => t!("settings-files-exclude"),
+            Setting::AutoReveal => t!("settings-auto-reveal"),
             Setting::PreviewOnClick => t!("settings-preview-on-click"),
             Setting::RemoteImages => t!("settings-remote-images"),
             Setting::TextWidth => t!("settings-text-width"),
+            Setting::SplitPreviewPosition => t!("settings-split-preview-position"),
+            Setting::MarkdownFont => t!("settings-markdown-font"),
+            Setting::MarkdownSize => t!("settings-markdown-size"),
             Setting::MarkdownLineNumbers => t!("settings-markdown-line-numbers"),
+            Setting::MarkdownStrictBreaks => t!("settings-markdown-strict-breaks"),
+            Setting::MarkdownOutline => t!("settings-markdown-outline"),
+            Setting::MarkdownDrag => t!("settings-markdown-drag"),
             Setting::MarkdownShortcuts => t!("settings-markdown-shortcuts"),
-            Setting::MarkdownFocus => t!("settings-markdown-focus"),
+            Setting::MarkdownFocus | Setting::LatexFocus => t!("settings-markdown-focus"),
             Setting::MarkdownTypewriter => t!("settings-markdown-typewriter"),
             Setting::MarkdownSelectionToolbar => t!("settings-markdown-selection-toolbar"),
+            Setting::MarkdownImageFolder => t!("settings-markdown-image-folder"),
+            Setting::MarkdownImageName => t!("settings-markdown-image-name"),
             Setting::CheckUpdates => t!("settings-check-updates"),
             Setting::Version => t!("settings-version"),
             Setting::Website => t!("settings-website"),
             Setting::Repository => "GitHub",
             Setting::Community => "Telegram",
+            Setting::Sponsor => t!("settings-sponsor"),
             Setting::License => t!("settings-license"),
             Setting::Updates => t!("settings-updates"),
             Setting::ReleaseNotes => t!("settings-release-notes"),
+            Setting::TrimTrailingWhitespace => t!("settings-trim-trailing-whitespace"),
+            Setting::InsertFinalNewline => t!("settings-insert-final-newline"),
             Setting::FormatOnSave => t!("settings-format-on-save"),
             Setting::FixOnSave => t!("settings-fix-on-save"),
             Setting::SkipOnSave => t!("settings-skip-on-save"),
-            Setting::FormatCommand(id) | Setting::FixCommand(id) => {
+            Setting::LspAutoStart => t!("settings-lsp-auto-start"),
+            Setting::LspInlayHints => t!("settings-lsp-inlay-hints"),
+            Setting::FormatCommand(id) | Setting::FixCommand(id) | Setting::LspCommand(id, _) => {
                 winc_syntax::find(id).map_or(id, |l| l.name)
             }
-            Setting::AddLanguage | Setting::AddFixLanguage => t!("settings-add-language"),
+            Setting::VimKey(c) => ctrl_label(c),
+            Setting::AiHeader(name) => name,
+            Setting::AddAiHeader => t!("settings-ai-add-header"),
+            Setting::AddLanguage | Setting::AddFixLanguage | Setting::AddLspLanguage => {
+                t!("settings-add-language")
+            }
+            Setting::ImportTheme => t!("theme-import"),
+            Setting::ThemePreview => t!("theme-import-preview"),
+            Setting::SaveTheme => t!("theme-import-save"),
+            Setting::ReplaceTheme => t!("theme-import-replace"),
+            Setting::CancelTheme => t!("common-cancel"),
+            Setting::NewTheme(_) => t!("settings-theme-new"),
             Setting::TerminalShell => t!("settings-terminal-shell"),
             Setting::TerminalPosition => t!("settings-terminal-position"),
             Setting::TerminalTabPosition => t!("settings-terminal-tab-position"),
             Setting::TerminalFont => t!("settings-terminal-font"),
             Setting::TerminalSize => t!("settings-terminal-size"),
             Setting::TerminalFontWeight => t!("settings-terminal-font-weight"),
+            Setting::TerminalCursorBlinking => t!("settings-terminal-cursor-blinking"),
             Setting::TerminalCopyOnSelect => t!("settings-terminal-copy-on-select"),
+            Setting::TerminalRightClick => t!("settings-terminal-right-click"),
             Setting::TerminalConfirmClose => t!("settings-terminal-confirm-close"),
+            Setting::TerminalRestoreOutput => t!("settings-terminal-restore-output"),
             Setting::TerminalPrompt => t!("settings-terminal-prompt"),
+            Setting::TerminalGitEditor => t!("settings-terminal-git-editor"),
             Setting::TerminalShellIntegration => t!("settings-terminal-shell-integration"),
+            Setting::TerminalMarkErrors => t!("settings-terminal-mark-errors"),
             Setting::TerminalApplicationPriority => t!("settings-terminal-application-priority"),
             Setting::TerminalOptionAsMeta => t!("settings-terminal-option-as-meta"),
             Setting::GitModule => "Git",
             Setting::GitConfirmPush => t!("settings-git-confirm-push"),
             Setting::GitRememberCredentials => t!("settings-git-remember-credentials"),
-            Setting::SystemProxy => t!("settings-system-proxy"),
+            Setting::GitTrustAllRepositories => t!("settings-git-trust-all"),
+            Setting::Proxy => t!("settings-proxy"),
             Setting::GitInlineBlame => t!("settings-git-inline-blame"),
+            Setting::GitCommitHistory => t!("settings-git-commit-history"),
+            Setting::GitLineCounts => t!("settings-git-line-counts"),
             Setting::GitAutoFetch => t!("settings-git-auto-fetch"),
             Setting::GitTree => t!("settings-git-tree"),
             Setting::GitStagingArea => t!("settings-git-staging-area"),
+            Setting::GitCombinedDiff => t!("settings-git-combined-diff"),
             Setting::GitOpenWorktree => t!("settings-git-open-worktree"),
+            Setting::GitLogPlacement => t!("settings-git-log-placement"),
+            Setting::GitScanDepth => t!("settings-git-scan-depth"),
             Setting::GitPullMode => t!("settings-git-pull"),
             Setting::GitPath => t!("settings-git-path"),
+            Setting::GitGenerateCommitMessage => t!("settings-git-generate-commit-message"),
+            Setting::AiBaseUrl => t!("settings-ai-base-url"),
+            Setting::AiApiKey => t!("settings-ai-api-key"),
+            Setting::AiProtocol => t!("settings-ai-protocol"),
+            Setting::AiModel => t!("settings-ai-model"),
+            Setting::AiReasoningEffort => t!("settings-ai-effort"),
+            Setting::AiCommitPrompt => t!("settings-ai-commit-prompt"),
+            Setting::AiTimeout => t!("settings-ai-timeout"),
+            Setting::AiVerifyCertificate => t!("settings-ai-verify-certificate"),
+            Setting::LatexPath => t!("settings-latex-path"),
             Setting::TerminalModule => t!("settings-terminal-module"),
             Setting::RemoteModule => t!("settings-remote-module"),
+            Setting::LspModule => t!("settings-lsp-module"),
+            Setting::RemoteRememberPasswords => t!("settings-remote-remember-passwords"),
+            Setting::ExplorerMenu => t!("settings-explorer-menu"),
+            Setting::FileAssociations => t!("settings-file-associations"),
+            Setting::ExportSettings => t!("settings-export"),
+            Setting::ImportSettings => t!("settings-import"),
             Setting::KeySearch => t!("settings-key-search"),
+            Setting::Keymap => t!("settings-keys-keymap"),
+            Setting::KeyMatches => t!("settings-key-matches"),
         }
     }
 
@@ -678,28 +813,70 @@ impl Setting {
             };
             return Some(text);
         }
+        // 冲突的键：说明它在编辑区对应的命令。
+        if let Setting::VimKey(c) = self {
+            let stroke = keymap::Stroke {
+                key: keymap::KeyCode::Char(c),
+                mods: keymap::Mods::CTRL,
+            };
+            let binding = keymap::editor_binding(stroke)?;
+            let action = binding.action.title();
+            return Some(Cow::Owned(t!("settings-vim-key-desc", action = action)));
+        }
         let text = match self {
             Setting::SystemTitleBar => Some(t!("settings-system-title-bar-desc")),
+            Setting::Zoom => Some(t!("settings-ui-zoom-desc")),
             Setting::AutoSave => Some(t!("settings-auto-save-desc")),
             Setting::HotExit => Some(t!("settings-hot-exit-desc")),
             Setting::ConfirmClose => Some(t!("settings-confirm-close-desc")),
+            Setting::QuitOnLastWindowClose => Some(t!("settings-quit-on-last-window-close-desc")),
+            Setting::CloseWhenEmpty => Some(t!("settings-close-when-empty-desc")),
             Setting::RestoreFolder => Some(t!("settings-restore-folder-desc")),
+            Setting::StartupView => Some(t!("settings-startup-view-desc")),
+            Setting::DefaultLanguage => Some(t!("settings-default-language-desc")),
+            Setting::DetectLanguageOnPaste => Some(t!("settings-detect-language-on-paste-desc")),
+            Setting::DragAndDrop => Some(t!("settings-drag-and-drop-desc")),
+            Setting::AutoPair(pair) => Some(auto_pair_desc(pair)),
             Setting::DropFolder => Some(t!("settings-drop-folder-desc")),
+            Setting::FindInFiles => Some(t!("settings-find-in-files-desc")),
             Setting::StickyScroll => Some(t!("settings-sticky-scroll-desc")),
             Setting::VimMode => Some(t!("settings-vim-mode-desc")),
             Setting::VimClipboard => Some(t!("settings-vim-clipboard-desc")),
             Setting::VimRelativeNumber => Some(t!("settings-vim-relative-number-desc")),
+            Setting::VimFindBar => Some(t!("settings-vim-find-bar-desc")),
             Setting::VimYankHighlight => Some(t!("settings-vim-yank-highlight-desc")),
             Setting::WordWrap => Some(t!("settings-word-wrap-desc")),
+            Setting::AlignColumns => Some(t!("settings-align-columns-desc")),
             Setting::WholeLines => Some(t!("settings-whole-lines-desc")),
             Setting::Outline => Some(t!("settings-outline-desc")),
+            Setting::OutlinePosition => Some(t!("settings-outline-position-desc")),
             Setting::CompactFolders => Some(t!("settings-compact-folders-desc")),
+            Setting::TreeSortOrder => Some(t!("settings-tree-sort-order-desc")),
+            Setting::TreeDetails => Some(t!("settings-tree-details-desc")),
+            Setting::ExpandLongNames => Some(t!("settings-expand-long-names-desc")),
+            Setting::FilesExclude => Some(t!("settings-files-exclude-desc")),
+            Setting::AutoReveal => Some(t!("settings-auto-reveal-desc")),
             Setting::PreviewOnClick => Some(t!("settings-preview-on-click-desc")),
             Setting::Minimap => Some(t!("settings-minimap-desc")),
+            Setting::UnsavedChanges => Some(t!("settings-unsaved-changes-desc")),
+            Setting::RenderLineEndings => Some(t!("settings-render-line-endings-desc")),
+            Setting::InlineDiagnostics => Some(t!("settings-inline-diagnostics-desc")),
+            Setting::EditorLigatures => Some(t!("settings-editor-ligatures-desc")),
+            Setting::ItalicComments => Some(t!("settings-italic-comments-desc")),
             Setting::LineNumbers => Some(t!("settings-line-numbers-desc")),
             Setting::DiffInline => Some(t!("settings-diff-inline-desc")),
+            Setting::DiffCollapse => Some(t!("settings-diff-collapse-desc")),
             Setting::RenderWhitespace => Some(t!("settings-render-whitespace-desc")),
+            Setting::BracketGuides => Some(t!("settings-bracket-guides-desc")),
+            Setting::BracketGuidesHorizontal => Some(t!("settings-bracket-guides-horizontal-desc")),
+            Setting::HighlightActiveBracketPair => {
+                Some(t!("settings-highlight-active-bracket-pair-desc"))
+            }
+            Setting::EditorRulers => Some(t!("settings-editor-rulers-desc")),
             Setting::StatusBar => Some(t!("settings-status-bar-desc")),
+            Setting::FullTabNames => Some(t!("settings-full-tab-names-desc")),
+            Setting::CloseTabOnDoubleClick => Some(t!("settings-close-tab-on-double-click-desc")),
+            Setting::NewFileOnDoubleClick => Some(t!("settings-new-file-on-double-click-desc")),
             Setting::RestoreWindow => Some(t!("settings-restore-window-desc")),
             Setting::Animations => Some(t!("settings-animations-desc")),
             Setting::SmoothScrolling => Some(t!("settings-smooth-scrolling-desc")),
@@ -707,39 +884,85 @@ impl Setting {
             Setting::BackgroundFit => Some(t!("settings-background-fit-desc")),
             Setting::BackgroundOpacity => Some(t!("settings-background-opacity-desc")),
             Setting::RemoteImages => Some(t!("settings-remote-images-desc")),
+            Setting::CursorStyle => Some(t!("settings-cursor-style-desc")),
+            Setting::CursorBlinking => Some(t!("settings-cursor-blinking-desc")),
+            Setting::SmoothCaret => Some(t!("settings-smooth-caret-desc")),
             Setting::TextWidth => Some(t!("settings-text-width-desc")),
+            Setting::SplitPreviewPosition => Some(t!("settings-split-preview-position-desc")),
             Setting::MarkdownLineNumbers => Some(t!("settings-markdown-line-numbers-desc")),
+            Setting::MarkdownStrictBreaks => Some(t!("settings-markdown-strict-breaks-desc")),
+            Setting::MarkdownOutline => Some(t!("settings-markdown-outline-desc")),
+            Setting::MarkdownDrag => Some(t!("settings-markdown-drag-desc")),
             Setting::MarkdownShortcuts => Some(t!("settings-markdown-shortcuts-desc")),
             Setting::MarkdownFocus => Some(t!("settings-markdown-focus-desc")),
             Setting::MarkdownTypewriter => Some(t!("settings-markdown-typewriter-desc")),
             Setting::MarkdownSelectionToolbar => {
                 Some(t!("settings-markdown-selection-toolbar-desc"))
             }
+            Setting::MarkdownImageFolder => Some(t!("settings-markdown-image-folder-desc")),
+            Setting::MarkdownImageName => Some(t!("settings-markdown-image-name-desc")),
             Setting::CheckUpdates => Some(t!("settings-check-updates-desc")),
             // 绘制时换成当前的更新状态（`UpdateState`）。
             Setting::Updates => Some(t!("settings-updates-off")),
+            Setting::Keymap => Some(t!("settings-keys-keymap-description")),
+            Setting::KeyMatches => Some(t!("settings-key-matches-desc")),
+            Setting::TrimTrailingWhitespace => Some(t!("settings-trim-trailing-whitespace-desc")),
+            Setting::InsertFinalNewline => Some(t!("settings-insert-final-newline-desc")),
             Setting::FormatOnSave => Some(t!("settings-format-on-save-desc")),
             Setting::FixOnSave => Some(t!("settings-fix-on-save-desc")),
             Setting::SkipOnSave => Some(t!("settings-skip-on-save-desc")),
+            Setting::LspAutoStart => Some(t!("settings-lsp-auto-start-desc")),
+            Setting::LspInlayHints => Some(t!("settings-lsp-inlay-hints-desc")),
             Setting::GitModule => Some(t!("settings-git-module-desc")),
             Setting::RemoteModule => Some(t!("settings-remote-module-desc")),
+            Setting::LspModule => Some(t!("settings-lsp-module-desc")),
+            Setting::RemoteRememberPasswords => Some(t!("settings-remote-remember-passwords-desc")),
+            Setting::ExplorerMenu => Some(t!("settings-explorer-menu-desc")),
+            Setting::FileAssociations => Some(t!("settings-file-associations-desc")),
+            Setting::ExportSettings => Some(t!("settings-export-desc")),
+            Setting::ImportSettings => Some(t!("settings-import-desc")),
             Setting::GitConfirmPush => Some(t!("settings-git-confirm-push-desc")),
             Setting::GitRememberCredentials => Some(t!("settings-git-remember-credentials-desc")),
-            Setting::SystemProxy => Some(t!("settings-system-proxy-desc")),
+            Setting::GitTrustAllRepositories => Some(t!("settings-git-trust-all-desc")),
+            Setting::Proxy => Some(t!("settings-proxy-desc")),
             Setting::GitInlineBlame => Some(t!("settings-git-inline-blame-desc")),
+            Setting::GitCommitHistory => Some(t!("settings-git-commit-history-desc")),
+            Setting::GitLineCounts => Some(t!("settings-git-line-counts-desc")),
             Setting::GitAutoFetch => Some(t!("settings-git-auto-fetch-desc")),
             Setting::GitTree => Some(t!("settings-git-tree-desc")),
             Setting::GitStagingArea => Some(t!("settings-git-staging-area-desc")),
+            Setting::GitCombinedDiff => Some(t!("settings-git-combined-diff-desc")),
             Setting::GitOpenWorktree => Some(t!("settings-git-open-worktree-desc")),
+            Setting::GitLogPlacement => Some(t!("settings-git-log-placement-desc")),
+            Setting::GitScanDepth => Some(t!("settings-git-scan-depth-desc")),
             Setting::GitPullMode => Some(t!("settings-git-pull-desc")),
             Setting::GitPath => Some(t!("settings-git-path-desc")),
+            Setting::GitGenerateCommitMessage => {
+                Some(t!("settings-git-generate-commit-message-desc"))
+            }
+            Setting::AiBaseUrl => Some(t!("settings-ai-base-url-desc")),
+            Setting::AiApiKey => Some(t!("settings-ai-api-key-desc")),
+            Setting::AiProtocol => Some(t!("settings-ai-protocol-desc")),
+            Setting::AiModel => Some(t!("settings-ai-model-desc")),
+            Setting::AiReasoningEffort => Some(t!("settings-ai-effort-desc")),
+            Setting::AiCommitPrompt => Some(t!("settings-ai-commit-prompt-desc")),
+            Setting::AiTimeout => Some(t!("settings-ai-timeout-desc")),
+            Setting::AiVerifyCertificate => Some(t!("settings-ai-verify-certificate-desc")),
+            Setting::LatexPath => Some(t!("settings-latex-path-desc")),
+            Setting::LatexFocus => Some(t!("settings-latex-focus-desc")),
             Setting::TerminalShell => Some(t!("settings-terminal-shell-desc")),
+            Setting::TerminalCursorStyle => Some(t!("settings-terminal-cursor-style-desc")),
+            Setting::TerminalCursorBlinking => Some(t!("settings-terminal-cursor-blinking-desc")),
             Setting::TerminalCopyOnSelect => Some(t!("settings-terminal-copy-on-select-desc")),
+            Setting::TerminalRightClick => Some(t!("settings-terminal-right-click-desc")),
             Setting::TerminalConfirmClose => Some(t!("settings-terminal-confirm-close-desc")),
+            Setting::TerminalRestoreOutput => Some(t!("settings-terminal-restore-output-desc")),
             Setting::TerminalPrompt => Some(t!("settings-terminal-prompt-desc")),
+            Setting::TerminalGitEditor => Some(t!("settings-terminal-git-editor-desc")),
             Setting::TerminalShellIntegration => {
                 Some(t!("settings-terminal-shell-integration-desc"))
             }
+            Setting::TerminalMarkErrors => Some(t!("settings-terminal-mark-errors-desc")),
             Setting::TerminalOptionAsMeta => Some(t!("settings-terminal-option-as-meta-desc")),
             Setting::TerminalApplicationPriority => {
                 Some(t!("settings-terminal-application-priority-desc"))
@@ -748,243 +971,9 @@ impl Setting {
         };
         text.map(Cow::Borrowed)
     }
-
-    /// 返回设置项右侧的控件种类。
-    pub fn control(self) -> SettingControl {
-        match self {
-            Setting::EditorFont | Setting::UiFont | Setting::TerminalFont => SettingControl::Font,
-            Setting::EditorSize
-            | Setting::UiSize
-            | Setting::FontWeight
-            | Setting::BackgroundOpacity
-            | Setting::TerminalSize
-            | Setting::TerminalFontWeight
-            | Setting::TabWidth => SettingControl::Stepper,
-            Setting::Theme => SettingControl::Themes,
-            Setting::LightTheme | Setting::DarkTheme => SettingControl::ThemeList,
-            Setting::SystemTitleBar
-            | Setting::HotExit
-            | Setting::ConfirmClose
-            | Setting::RestoreFolder
-            | Setting::CompactFolders
-            | Setting::PreviewOnClick
-            | Setting::StickyScroll
-            | Setting::VimMode
-            | Setting::VimRelativeNumber
-            | Setting::VimYankHighlight
-            | Setting::WordWrap
-            | Setting::WholeLines
-            | Setting::Minimap
-            | Setting::Outline
-            | Setting::LineNumbers
-            | Setting::DiffInline
-            | Setting::StatusBar
-            | Setting::RestoreWindow
-            | Setting::Animations
-            | Setting::SmoothScrolling
-            | Setting::RemoteImages
-            | Setting::MarkdownLineNumbers
-            | Setting::MarkdownShortcuts
-            | Setting::MarkdownFocus
-            | Setting::MarkdownTypewriter
-            | Setting::MarkdownSelectionToolbar
-            | Setting::CheckUpdates
-            | Setting::FormatOnSave
-            | Setting::FixOnSave
-            | Setting::GitModule
-            | Setting::GitConfirmPush
-            | Setting::GitRememberCredentials
-            | Setting::SystemProxy
-            | Setting::GitInlineBlame
-            | Setting::GitAutoFetch
-            | Setting::GitTree
-            | Setting::GitStagingArea
-            | Setting::TerminalModule
-            | Setting::RemoteModule
-            | Setting::TerminalCopyOnSelect
-            | Setting::TerminalConfirmClose
-            | Setting::TerminalPrompt
-            | Setting::TerminalShellIntegration
-            | Setting::TerminalApplicationPriority => SettingControl::Switch,
-            Setting::FormatCommand(_)
-            | Setting::FixCommand(_)
-            | Setting::TerminalShell
-            | Setting::GitPath => SettingControl::Command,
-            Setting::SkipOnSave
-            | Setting::Language
-            | Setting::BackgroundImage
-            | Setting::BackgroundFit
-            | Setting::TextWidth
-            | Setting::Zoom
-            | Setting::RenderWhitespace
-            | Setting::VimClipboard
-            | Setting::TerminalPosition
-            | Setting::TerminalTabPosition
-            | Setting::TerminalOptionAsMeta
-            | Setting::DropFolder
-            | Setting::AutoSave
-            | Setting::GitOpenWorktree
-            | Setting::GitPullMode => SettingControl::Choice,
-            Setting::AddLanguage | Setting::AddFixLanguage => SettingControl::Action,
-            Setting::KeySearch => SettingControl::Search,
-            Setting::Version => SettingControl::Product,
-            Setting::ReleaseNotes
-            | Setting::Website
-            | Setting::Repository
-            | Setting::Community
-            | Setting::License => SettingControl::Link,
-            Setting::Updates => SettingControl::Button,
-        }
-    }
 }
 
-/// 设置项右边的控件种类。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SettingControl {
-    /// 字体名输入框。
-    Font,
-    /// 加减数值。
-    Stepper,
-    /// 外观（跟随系统、浅色、深色）的缩略图，在名称右边。
-    Themes,
-    /// 一排主题缩略图，在名称下面。
-    ThemeList,
-    /// 开关。
-    Switch,
-    /// 格式化工具、默认 shell：点击后弹出菜单的值；选择「自定义命令…」时换成比字体名输入框
-    /// 更宽的输入框。
-    Command,
-    /// 组下方的文字按钮（「添加语言…」）。
-    Action,
-    /// 点击后弹出菜单的值，显示当前选择（如「语言」「排除的语言」）。
-    Choice,
-    /// 「快捷键」页的搜索框；不按设置行排列，整页单独布局（[`KeysLayout`]）。
-    Search,
-    /// 「关于」页顶部的产品信息：图标、名称和版本号，水平居中，没有左侧的名称；点击版本号复制
-    /// （见 [`ProductParts`]）。
-    Product,
-    /// 右侧一段链接文字，后跟外链箭头；点击后在浏览器中打开。
-    Link,
-    /// 右侧的按钮（「检查更新」）。
-    Button,
-}
-
-/// 返回「语言」中选项 `choice` 的名称。
-///
-/// 返回「背景显示方式」中选项 `choice` 的名字。
-pub fn background_fit_label(choice: winc_config::BackgroundFit) -> &'static str {
-    use winc_config::BackgroundFit::{Fill, Fit, Stretch, Tile};
-    match choice {
-        Fill => t!("settings-background-fit-fill"),
-        Fit => t!("settings-background-fit-fit"),
-        Stretch => t!("settings-background-fit-stretch"),
-        Tile => t!("settings-background-fit-tile"),
-    }
-}
-
-/// 返回「Markdown 预览正文宽度」中选项 `choice` 的名字。
-pub fn text_width_label(choice: winc_config::TextWidth) -> &'static str {
-    use winc_config::TextWidth::{Full, Standard, Wide};
-    match choice {
-        Standard => t!("settings-text-width-standard"),
-        Wide => t!("settings-text-width-wide"),
-        Full => t!("settings-text-width-full"),
-    }
-}
-
-/// 返回「自动保存」设置中选项 `choice` 的名字。
-pub fn auto_save_label(choice: winc_config::AutoSave) -> &'static str {
-    use winc_config::AutoSave::{AfterDelay, Off, OnFocusChange};
-
-    match choice {
-        Off => t!("settings-auto-save-off"),
-        OnFocusChange => t!("settings-auto-save-focus"),
-        AfterDelay => t!("settings-auto-save-delay"),
-    }
-}
-
-/// 返回「拖入目录」设置中选项 `choice` 的名字。
-pub fn drop_folder_label(choice: winc_config::FolderDrop) -> &'static str {
-    use winc_config::FolderDrop::{Add, Ask, Open};
-
-    match choice {
-        Ask => t!("settings-git-open-worktree-ask"),
-        Add => t!("settings-drop-folder-add"),
-        Open => t!("settings-drop-folder-open"),
-    }
-}
-
-/// 返回打开工作树的方式 `choice` 在设置中显示的名称。
-pub fn open_worktree_label(choice: winc_config::WorktreeOpen) -> &'static str {
-    use winc_config::WorktreeOpen::{Ask, CurrentWindow, NewWindow};
-    match choice {
-        Ask => t!("settings-git-open-worktree-ask"),
-        NewWindow => t!("settings-git-open-worktree-new"),
-        CurrentWindow => t!("settings-git-open-worktree-current"),
-    }
-}
-
-/// 返回拉取方式 `choice` 在设置中显示的名称。
-pub fn pull_mode_label(choice: winc_config::PullMode) -> &'static str {
-    use winc_config::PullMode::{Config, Merge, Rebase};
-    match choice {
-        Config => t!("settings-git-pull-config"),
-        Merge => t!("settings-git-pull-merge"),
-        Rebase => t!("settings-git-pull-rebase"),
-    }
-}
-
-/// 返回「Vim 剪贴板」设置中选项 `choice` 的名字。
-pub fn vim_clipboard_label(choice: winc_config::VimClipboard) -> &'static str {
-    use winc_config::VimClipboard::{Always, Register, Yank};
-    match choice {
-        Register => t!("settings-vim-clipboard-register"),
-        Yank => t!("settings-vim-clipboard-yank"),
-        Always => t!("settings-vim-clipboard-always"),
-    }
-}
-
-/// 返回「空白符」设置中选项 `choice` 的名字。
-pub fn whitespace_label(choice: winc_config::RenderWhitespace) -> &'static str {
-    use winc_config::RenderWhitespace::{All, None, Selection, Trailing};
-    match choice {
-        None => t!("settings-render-whitespace-none"),
-        Selection => t!("settings-render-whitespace-selection"),
-        Trailing => t!("settings-render-whitespace-trailing"),
-        All => t!("settings-render-whitespace-all"),
-    }
-}
-
-/// 返回「Meta 键」设置中选项 `choice` 的名字。
-pub fn option_as_meta_label(choice: winc_config::OptionAsMeta) -> &'static str {
-    use winc_config::OptionAsMeta::{Both, Left, None, Right};
-    match choice {
-        Left => t!("settings-terminal-option-as-meta-left"),
-        Right => t!("settings-terminal-option-as-meta-right"),
-        Both => t!("settings-terminal-option-as-meta-both"),
-        None => t!("settings-terminal-option-as-meta-none"),
-    }
-}
-
-/// 「跟随系统」使用当前界面语言，各语言的名称以该语言自身书写，不随界面语言变化。
-pub fn locale_label(choice: winc_i18n::LocaleChoice) -> &'static str {
-    match choice {
-        winc_i18n::LocaleChoice::Auto => t!("settings-language-auto"),
-        winc_i18n::LocaleChoice::Fixed(locale) => locale.native_name(),
-    }
-}
-
-/// 返回一段界面文字的函数；文字随当前界面语言变化，常量表中以此代替字符串。
-pub type Label = fn() -> &'static str;
-
-/// 主题缩略图及返回其名称的函数，顺序为从左到右。
-pub const THEME_CHOICES: [(ThemeChoice, Label); 3] = [
-    (ThemeChoice::Auto, || t!("settings-theme-auto")),
-    (ThemeChoice::Light, || t!("settings-theme-light")),
-    (ThemeChoice::Dark, || t!("settings-theme-dark")),
-];
-
-/// 设置页滚动条的轨道：贴着滚动区域 `area`（正文或快捷键列表）的右边，宽 4，上下各让出 4。
+/// 设置浮层的滚动条轨道：贴着滚动区域 `area` 的右边，宽 4，上下各让出 4。
 pub fn settings_track(area: Rect) -> Rect {
     Rect::new(area.right() - 7.0, area.y + 4.0, 4.0, area.h - 8.0)
 }
@@ -1011,6 +1000,8 @@ pub enum SettingsPart {
     SearchField,
     /// 分类栏中的一项。
     Page(SettingsPage),
+    /// 名称后面的「恢复默认」，改过的项才有：点击后恢复默认。
+    Reset(Setting),
     /// 字体名、格式化命令的输入框。
     Field(Setting),
     /// 字体输入框右端的下拉按钮。
@@ -1037,6 +1028,8 @@ pub enum SettingsPart {
     KeyEdit(keymap::Action),
     /// 悬停在改过的一行上时出现的「恢复默认」。
     KeyReset(keymap::Action),
+    /// 悬停在被 Vim 占用的一行上时出现的「查看冲突」：打开设置中这个 `Ctrl` 键的归属。
+    KeyVim(keymap::Action, char),
     /// 修改快捷键时第几个已有的键上的 ×。
     KeyRemove(usize),
     /// 修改快捷键时的「保存」。
@@ -1060,15 +1053,21 @@ pub struct SettingsView<'a> {
     pub page: SettingsPage,
     /// 分类栏顶部搜索框中的文字；不为空白时正文换成搜索结果。
     pub query: &'a str,
-    /// 格式化页列出的语言。
-    pub languages: &'a ToolLanguages,
+    /// 随状态列出的行（格式化页的语言、Vim 的冲突键）。
+    pub listed: &'a Listed,
     /// 分类栏中「终端」一项的显示比例（0 到 1，开关终端模块时渐变，见
     /// [`SettingsPage::listed`]）。
     pub terminal: f32,
     /// 分类栏中「Git」一项的显示比例，同 [`Self::terminal`]。
     pub git: f32,
+    /// 分类栏中「远程」一项的显示比例，同 [`Self::terminal`]。
+    pub remote: f32,
+    /// 分类栏中「语言服务器」一项的显示比例，同 [`Self::terminal`]。
+    pub lsp: f32,
     /// 正在输入的设置项：输入格式化命令时换成更宽的输入框。
     pub editing: Option<Setting>,
+    /// 分类列表的滚动量（像素）。
+    pub nav_scroll: f32,
     /// 正文的滚动量（像素）。
     pub scroll: f32,
     /// 卡片相对窗口中央的偏移（逻辑像素），见 [`settings_card`]。
@@ -1095,38 +1094,38 @@ pub fn settings_card(window: Rect, (dx, dy): (f32, f32)) -> Rect {
     )
 }
 
-/// 返回搜索 `query` 时正文列出的各组：各页中名称或说明含有 `query` 的设置项
-/// （[`Setting::matches`]），按页和页内的顺序排列。
+/// 返回搜索 `query` 时正文列出的各组：每页中名称或说明含有 `query` 的设置项
+/// （[`Setting::matches`]）合为一组，以页名为标题；页名或组标题含有 `query` 时是该页或该组的
+/// 全部设置项。
 ///
-/// 有标题的组（主题、格式化工具）保留原标题，其余各组合并为一组，以页名为标题；「快捷键」页和
-/// 组下方的文字按钮不参与搜索。`modules` 为各模块是否开启（见 [`SettingsPage::listed`]）。
-pub fn search_sections(query: &str, languages: &ToolLanguages, modules: Modules) -> Vec<Section> {
+/// 各组按页的顺序排列，组内按页内的顺序；组下方的文字按钮不参与搜索。「快捷键」页列出键位方案
+/// （[`Setting::Keymap`]），以及有命令的名称或按键与 `query` 相符时的 [`Setting::KeyMatches`]。
+/// `modules` 为各模块是否开启（见 [`SettingsPage::listed`]）。
+pub fn search_sections(query: &str, listed: &Listed, modules: Modules) -> Vec<Section> {
     let query = query.trim().to_lowercase();
-    let mut found = Vec::new();
-    for page in SettingsPage::listed(modules).filter(|&page| page != SettingsPage::Keys) {
-        let mut plain = Vec::new();
-        let mut titled = Vec::new();
-        for section in page.sections(languages) {
-            let items: Vec<Setting> = (section.items.into_iter())
-                .filter(|s| s.control() != SettingControl::Action && s.matches(&query))
-                .collect();
-            match section.title {
-                _ if items.is_empty() => {}
-                Some(title) => titled.push(Section {
-                    title: Some(title),
-                    items,
-                }),
-                None => plain.extend(items),
-            }
-        }
-        if !plain.is_empty() {
-            found.push(Section {
-                title: Some(page.title()),
-                items: plain,
+    let query = query.as_str();
+    let named = move |title: &str| title.to_lowercase().contains(query);
+    let found = SettingsPage::listed(modules).map(|page| {
+        let whole = named(page.title());
+        let items: Vec<Setting> = if page == SettingsPage::Keys {
+            let keymap = (whole || Setting::Keymap.matches(query)).then_some(Setting::Keymap);
+            let commands = (crate::keymap::count_matches(query) > 0).then_some(Setting::KeyMatches);
+            keymap.into_iter().chain(commands).collect()
+        } else {
+            let items = page.sections(listed).into_iter().flat_map(|section| {
+                let whole = whole || section.title.is_some_and(named);
+                (section.items.into_iter())
+                    .filter(|s| s.control() != SettingControl::Action)
+                    .filter(move |s| whole || s.matches(query))
             });
+            items.collect()
+        };
+        Section {
+            title: Some(page.title()),
+            items,
         }
-        found.extend(titled);
-    }
+    });
+    let found: Vec<Section> = found.filter(|s| !s.items.is_empty()).collect();
     found
 }
 
@@ -1144,6 +1143,12 @@ pub struct SettingsLayout {
     pub nav: Rect,
     /// 分类栏顶部的搜索框。
     pub search: Rect,
+    /// 分类列表可滚动的区域，搜索框固定在上方。
+    pub nav_body: Rect,
+    /// 分类列表限制到有效范围内的滚动量。
+    pub nav_scroll: f32,
+    /// 分类列表的最大滚动量。
+    pub nav_max_scroll: f32,
     /// 分类栏中的每一项及其位置。
     pub pages: Vec<(SettingsPage, Rect)>,
     /// 正在显示的页。
@@ -1165,6 +1170,8 @@ pub struct SettingsLayout {
     pub separators: Vec<Rect>,
     /// 各设置行。
     pub rows: Vec<SettingRow>,
+    /// 「关于」页最下方版权与许可声明所在的行；其他页和搜索时为 `None`。
+    pub footer: Option<Rect>,
     /// 内容的总高度（像素），用于计算最大滚动量。
     pub content_h: f32,
 }
@@ -1185,20 +1192,24 @@ pub struct SettingRow {
 impl SettingsLayout {
     /// 计算设置浮层的几何。
     ///
-    /// `window` 是窗口矩形，`view` 是当前的界面状态，`measure` 返回一段说明文字的宽度（逻辑
-    /// 像素），说明放不下一行时折行，该行随之加高。
+    /// `measure` 按文字的种类返回其宽度（逻辑像素）：说明放不下一行时折行，该行随之加高；
+    /// 文字按钮随标签加宽。
     pub fn compute(
         window: Rect,
         view: &SettingsView<'_>,
-        measure: &mut dyn FnMut(&str) -> f32,
+        themes: &Themes,
+        measure: &mut dyn FnMut(&str, SettingsText) -> f32,
     ) -> Self {
         let &SettingsView {
             page,
             query,
-            languages,
+            listed,
             terminal,
             git,
+            remote,
+            lsp,
             editing,
+            nav_scroll,
             scroll,
             offset,
         } = view;
@@ -1206,29 +1217,20 @@ impl SettingsLayout {
         let card = settings_card(window, offset);
 
         let nav = Rect::new(card.x, card.y, SETTINGS_NAV_W.min(card.w), card.h);
-        // 搜索框与右侧标题行垂直居中对齐，各页列在其下。「终端」一项的高度按显示比例收放，
-        // 下方各项随之滑动。
-        let search = Rect::new(
-            nav.x + 8.0,
-            card.y + (SETTINGS_HEADER - SETTINGS_CONTROL_H) / 2.0,
-            (nav.w - 16.0).max(0.0),
-            SETTINGS_CONTROL_H,
-        );
-        let mut y = search.bottom() + 8.0;
-        let pages = SettingsPage::ALL
-            .into_iter()
-            .filter_map(|page| {
-                let share = match page {
-                    SettingsPage::Terminal => terminal,
-                    SettingsPage::Git => git,
-                    _ => 1.0,
-                };
-                let h = SETTINGS_NAV_ROW * share;
-                let row = Rect::new(nav.x + 8.0, y, (nav.w - 16.0).max(0.0), h);
-                y += (SETTINGS_NAV_ROW + 2.0) * share;
-                (share > 0.0).then_some((page, row))
-            })
-            .collect();
+        // 「语言服务器」「Git」「终端」「远程」四项的高度按显示比例收放，下方各项随之滑动。
+        let nav::NavParts {
+            search,
+            list: nav_body,
+            scroll: nav_scroll,
+            max_scroll: nav_max_scroll,
+            pages,
+        } = nav::NavParts::compute(nav, nav_scroll, |page| match page {
+            SettingsPage::Terminal => terminal,
+            SettingsPage::Git => git,
+            SettingsPage::Remote => remote,
+            SettingsPage::LanguageServices => lsp,
+            _ => 1.0,
+        });
 
         let right = Rect::new(nav.right(), card.y, (card.w - nav.w).max(0.0), card.h);
         let header = Rect::new(right.x, right.y, right.w, SETTINGS_HEADER.min(right.h));
@@ -1259,26 +1261,31 @@ impl SettingsLayout {
             let modules = Modules {
                 git: git > 0.0,
                 terminal: terminal > 0.0,
+                remote: remote > 0.0,
+                lsp: lsp > 0.0,
             };
-            search_sections(query, languages, modules)
+            search_sections(query, listed, modules)
         } else {
-            page.sections(languages)
+            page.sections(listed)
         };
         for (i, section) in sections.into_iter().enumerate() {
             if i > 0 {
                 y += SETTINGS_GROUP_GAP;
             }
             if let Some(title) = section.title {
-                // 与组内名称左对齐。
-                let line = Rect::new(x + SETTINGS_INSET, y, group_w, SETTINGS_TITLE);
+                // 与组的底色左对齐。
+                let line = Rect::new(x, y, group_w, SETTINGS_TITLE);
                 headings.push((line, title));
                 y += SETTINGS_TITLE;
             }
+            // 正在输入的「添加请求头…」作为组的最后一行，右侧是输入框。
             let (in_group, below): (Vec<Setting>, Vec<Setting>) = section
                 .items
                 .into_iter()
-                .partition(|s| s.control() != SettingControl::Action);
+                .partition(|&s| s.control() != SettingControl::Action || editing == Some(s));
 
+            // 一组里各项都有说明时才写说明：各行等高。
+            let described = in_group.iter().all(|s| s.description().is_some());
             let top = y;
             for (n, setting) in in_group.into_iter().enumerate() {
                 if n > 0 {
@@ -1286,7 +1293,10 @@ impl SettingsLayout {
                     separators.push(Rect::new(x + SETTINGS_INSET, y, inner.max(0.0), 1.0));
                 }
                 let editing = editing == Some(setting);
-                let h = row_height(setting, Rect::new(x, y, group_w, 0.0), editing, measure);
+                let place = (Rect::new(x, y, group_w, 0.0), editing, described);
+                let h = row_height(setting, place, themes, &mut |text| {
+                    measure(text, SettingsText::Description)
+                });
                 let row = Rect::new(x, y, group_w, h);
                 let control = control_rect(setting, row, editing);
                 rows.push(SettingRow {
@@ -1303,7 +1313,9 @@ impl SettingsLayout {
             // 组下方的文字按钮：左边与组对齐，悬停底色只覆盖按钮自身的大小。
             for setting in below {
                 y += 8.0;
-                let row = Rect::new(x, y, SETTINGS_LINK_W.min(group_w), SETTINGS_LINK_H);
+                let action = ActionButton::new(setting, listed);
+                let w = action.width(measure(action.label, SettingsText::Label), group_w);
+                let row = Rect::new(x, y, w, SETTINGS_LINK_H);
                 rows.push(SettingRow {
                     setting,
                     row,
@@ -1313,10 +1325,21 @@ impl SettingsLayout {
             }
         }
 
+        // 「关于」页最下方：版权与许可声明，不可点击。
+        let footer = (page == SettingsPage::About && !searching).then(|| {
+            y += SETTINGS_FOOTER_GAP;
+            let line = Rect::new(x, y, group_w, SETTINGS_DESC_LINE);
+            y += SETTINGS_DESC_LINE;
+            line
+        });
+
         SettingsLayout {
             card,
             nav,
             search,
+            nav_body,
+            nav_scroll,
+            nav_max_scroll,
             pages,
             page,
             searching,
@@ -1327,6 +1350,7 @@ impl SettingsLayout {
             headings,
             separators,
             rows,
+            footer,
             content_h: y + scroll - body.y + SETTINGS_BOTTOM,
         }
     }
@@ -1347,7 +1371,7 @@ impl SettingsLayout {
     }
 
     /// 返回 `(x, y)` 处可点击的部件；落在控件之外时返回 `None`。
-    pub fn part_at(&self, x: f32, y: f32) -> Option<SettingsPart> {
+    pub fn part_at(&self, x: f32, y: f32, themes: &Themes) -> Option<SettingsPart> {
         if self.close.contains(x, y) {
             return Some(SettingsPart::Close);
         }
@@ -1355,7 +1379,9 @@ impl SettingsLayout {
             return Some(SettingsPart::SearchField);
         }
 
-        if let Some(&(page, _)) = self.pages.iter().find(|(_, r)| r.contains(x, y)) {
+        if self.nav_body.contains(x, y)
+            && let Some(&(page, _)) = self.pages.iter().find(|(_, r)| r.contains(x, y))
+        {
             return Some(SettingsPart::Page(page));
         }
 
@@ -1370,6 +1396,10 @@ impl SettingsLayout {
                 Some(SettingsPart::FontMenu(row.setting))
             }
             SettingControl::Font | SettingControl::Command => {
+                Some(SettingsPart::Field(row.setting))
+            }
+            // 「添加请求头…」输入时控件缩成输入框，按输入框处理。
+            SettingControl::Action if row.control != row.row => {
                 Some(SettingsPart::Field(row.setting))
             }
             SettingControl::Switch => Some(SettingsPart::Switch(row.setting)),
@@ -1389,46 +1419,41 @@ impl SettingsLayout {
             SettingControl::Themes => (0..THEME_CHOICES.len())
                 .find(|&i| theme_segment(row.control, i).contains(x, y))
                 .map(|i| SettingsPart::Theme(THEME_CHOICES[i].0)),
-            SettingControl::ThemeList => {
-                let dark = row.setting == Setting::DarkTheme;
-                (0..crate::theme::themes(dark).len())
-                    .find(|&i| theme_tile(row.control, i).contains(x, y))
-                    .map(|i| SettingsPart::NamedTheme(dark, i))
-            }
+            SettingControl::ThemeList => theme_part(row, themes, x, y),
             SettingControl::Product => (ProductParts::new(row.row).version.contains(x, y))
                 .then_some(SettingsPart::Copy(row.setting)),
             SettingControl::Link => Some(SettingsPart::Link(row.setting)),
-            SettingControl::Search => None,
+            SettingControl::Search | SettingControl::Preview => None,
         }
     }
 }
 
-/// 返回宽 `width` 的组里一行的高度。
+/// 返回一行的高度。
 ///
-/// 格式化命令行在名称下方显示所用的命令，因此总是两行高；有说明的行按说明折成的行数加高
+/// 格式化命令行在名称下方显示所用的命令，因此总是两行高；写说明的行按说明折成的行数加高
 /// （见 [`description_lines`]）；主题一行是几排缩略图，高度按主题个数和组宽算。
 ///
-/// `row` 给出该行的横向位置和宽度，`editing` 为该行是否正在输入，`measure` 量说明文字的宽度。
+/// `row` 给出该行的横向位置和宽度，`editing` 为该行是否正在输入，`described` 为所在的组是否写
+/// 说明，`measure` 量说明文字的宽度。
 fn row_height(
     setting: Setting,
-    row: Rect,
-    editing: bool,
+    (row, editing, described): (Rect, bool, bool),
+    themes: &Themes,
     measure: &mut dyn FnMut(&str) -> f32,
 ) -> f32 {
     match setting.control() {
         SettingControl::ThemeList => {
-            let n = crate::theme::themes(setting == Setting::DarkTheme).len();
-            let rows = n.div_ceil(THEME_COLUMNS) as f32;
-            let tile = theme_tile_size((row.w - SETTINGS_INSET * 2.0).max(0.0));
-            rows * tile.1 + (rows - 1.0) * THEME_GRID_GAP + THEME_GRID_PAD * 2.0
+            let count = themes.list(setting == Setting::DarkTheme).len();
+            theme_grid_height(count, (row.w - SETTINGS_INSET * 2.0).max(0.0))
         }
         SettingControl::Command
-            if !matches!(setting, Setting::TerminalShell | Setting::GitPath) =>
+            if setting != Setting::TerminalShell && !setting.is_text_field() =>
         {
             SETTINGS_ROW_TALL
         }
+        SettingControl::Preview => 104.0,
         SettingControl::Product => SETTINGS_PRODUCT_H,
-        _ => match setting.description() {
+        _ => match setting.description().filter(|_| described) {
             Some(text) => {
                 let room = description_room(row, control_rect(setting, row, editing));
                 let lines = description_lines(setting, &text, room, measure).len();
@@ -1437,32 +1462,4 @@ fn row_height(
             None => SETTINGS_ROW,
         },
     }
-}
-
-/// 返回一行中说明文字可用的宽度（逻辑像素）：从名称的左缘到控件左侧，留出 16 的间隔。
-pub fn description_room(row: Rect, control: Rect) -> f32 {
-    (control.x - row.x - SETTINGS_INSET - 16.0).max(0.0)
-}
-
-/// 把 `setting` 的说明 `text` 按宽度 `room` 折成多行，最多 [`SETTINGS_DESC_LINES`] 行；
-/// 放不下时最后一行是剩下的全部文字，由绘制时在末尾截短。
-///
-/// 「软件更新」一行下方是单行的更新状态，不折行。
-pub fn description_lines<'a>(
-    setting: Setting,
-    text: &'a str,
-    room: f32,
-    measure: &mut dyn FnMut(&str) -> f32,
-) -> Vec<&'a str> {
-    if setting == Setting::Updates {
-        return vec![text];
-    }
-    let mut lines = crate::layout::wrap_text(text, room, measure);
-    if lines.len() > SETTINGS_DESC_LINES {
-        // 各行都是 `text` 的子串：最后一行从它在 `text` 中的位置一直取到末尾。
-        let start = lines[SETTINGS_DESC_LINES - 1].as_ptr() as usize - text.as_ptr() as usize;
-        lines.truncate(SETTINGS_DESC_LINES - 1);
-        lines.push(&text[start..]);
-    }
-    lines
 }

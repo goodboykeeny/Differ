@@ -9,6 +9,7 @@
 #[cfg(any(windows, test))]
 mod escape;
 pub mod fs;
+pub mod host_path;
 pub mod local;
 mod path;
 pub mod remote;
@@ -17,7 +18,7 @@ mod target;
 pub mod testing;
 
 pub use path::{
-    Location, carry_name, display, ensure_local, is_remote, join, locate, native_lossy,
-    relative_lossy, virtual_path,
+    Location, carry_name, display, ensure_local, is_remote, join, locate, names_host, native_lossy,
+    relative_lossy, resolve, virtual_path,
 };
 pub use target::Target;

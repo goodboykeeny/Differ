@@ -1,10 +1,11 @@
-//! 提取文件中的符号，供「转到符号」使用（在 ⌘P 面板中输入 `@`）。
+//! 提取文件中的符号，供「转到符号」（或在快速打开中输入 `@`）和侧栏底部的大纲使用。
 //!
 //! 与 [`crate::navigation::definition`] 相同，本模块逐行用正则识别常见写法，不接入语言服务器。
 //! 识别的符号包括函数、方法、类型、模块、顶层的常量和变量、Markdown 标题、配置文件的小节。
 //!
 //! 符号的归属按缩进（Markdown 为标题级别）判断：位于其前、层级更浅且距离最近的类型、函数、
-//! 模块或标题是它的上级；直接位于类型或模块之下的函数记为方法。
+//! 模块或标题是它的上级；直接位于类型或模块之下的函数记为方法。层级记在 [`Symbol::depth`]，
+//! 两个列表据此缩进或排成树。
 
 use std::sync::LazyLock;
 
@@ -97,7 +98,7 @@ const ANNOTATIONS: &str = r"(?:@IDENT(?:\.IDENT)*(?:\([^()]*\))?\s+)*";
 /// 声明语句：关键字（`fn`、`def`、`class`、`struct` 等）后跟名字，关键字前可以有注解和修饰词。
 static DECLARATION: LazyLock<Regex> = LazyLock::new(|| {
     regex(
-        r#"^\s*ANNOTATIONS(?:(?:pub(?:\s*\([^)]*\))?|export|default|declare|abstract|final|sealed|open|data|inline|value|private|public|protected|internal|static|async|unsafe|extern(?:\s+"[^"]*")?|const|override|suspend|partial|enum|annotation|companion)\s+)*(?P<kw>fn|def|func|function\*?|fun|class|struct|enum|trait|interface|type|union|mod|module|namespace|protocol|extension|object|record|macro_rules!)\s+(?:<[^>]*>\s*)?(?:IDENT\.)*(?P<name>IDENT)"#,
+        r#"^\s*ANNOTATIONS(?:(?:pub(?:\s*\([^)]*\))?|export|default|declare|abstract|final|sealed|open|data|inline|value|private|public|protected|internal|static|async|unsafe|extern(?:\s+"[^"]*")?|const|override|suspend|partial|enum|annotation|companion|mut|redef|foreign)\s+)*(?P<kw>fn|def|func|function\*?|fun|class|struct|enum|trait|interface|type|union|mod|module|namespace|protocol|extension|object|record|macro_rules!)\s+(?:<[^>]*>\s*)?(?:IDENT\.)*(?P<name>IDENT)"#,
     )
 });
 
@@ -198,6 +199,18 @@ static TOP_VARIABLE: LazyLock<Regex> = LazyLock::new(|| {
 static PY_ASSIGN: LazyLock<Regex> =
     LazyLock::new(|| regex(r"^(?P<name>IDENT)\s*(?::[^=]*)?=(?:[^=]|$)"));
 
+/// Jai 的声明以名字和冒号开头；双冒号后面的值决定是类型、过程、模块还是普通常量。
+static JAI_DECL: LazyLock<Regex> = LazyLock::new(|| {
+    regex(
+        r"(?x) ^\s*(?:using\s+)?(?P<name>IDENT)\s*:
+        (?: :\s* (?:
+            (?P<ty>struct|enum_flags|enum|union|interface)\b
+          | (?P<module>\#import\b)
+          | (?P<proc>\(\s*(?:\)|$|(?:using\s+)?IDENT(?:\s*,\s*IDENT)*\s*:))
+        ))?",
+    )
+});
+
 /// shell 函数：`name() {` 或 `function name {`。
 static SHELL_FUNCTION: LazyLock<Regex> =
     LazyLock::new(|| regex(r"^\s*(?:function\s+(?P<name>[\w.:-]+)|(?P<bare>[\w.:-]+)\s*\(\))"));
@@ -270,13 +283,29 @@ pub fn symbols(text: &Rope, language: &Language) -> Vec<Symbol> {
     let mut line = String::new();
     let mut c = CContext::default();
     let c_family = is_c_family(language);
+    let mut jai = (language.id == "jai")
+        .then(|| winc_syntax::by_id("jai").map(winc_syntax::Highlighter::new))
+        .flatten();
+    let mut tokens = Vec::new();
 
     for (i, slice) in text.lines().enumerate() {
         line.clear();
         line.extend(slice.chunks());
         let content = line.trim_end_matches(['\n', '\r']);
 
-        if skip.line(content, language) {
+        if let Some(highlighter) = &mut jai {
+            highlighter.tokens(text, i, &mut tokens);
+            if highlighter.known_quoted(i) == Some(true)
+                || tokens.first().is_some_and(|token| {
+                    matches!(
+                        token.kind,
+                        winc_syntax::TokenKind::String | winc_syntax::TokenKind::Comment
+                    ) && content.chars().take(token.start).all(char::is_whitespace)
+                })
+            {
+                continue;
+            }
+        } else if skip.line(content, language) {
             continue;
         }
         let recognized = if c_family {
@@ -345,12 +374,14 @@ pub fn symbols(text: &Rope, language: &Language) -> Vec<Symbol> {
     found
 }
 
-/// 逐行跟踪注释和多行字符串的状态，用于跳过其中的行：块注释、Python 的三引号字符串、
-/// Markdown 的围栏代码块。
+/// 逐行跟踪注释和多行字符串的状态，用于跳过其中的行：块注释、长括号（Lua 的 `[[…]]`、
+/// `--[[…]]`）、Python 的三引号字符串、Markdown 的围栏代码块。
 #[derive(Default)]
 struct Skip {
-    /// 位于块注释内。
-    block_comment: bool,
+    /// 位于块注释内时，结束它的写法。
+    block_comment: Option<&'static str>,
+    /// 位于长括号内时，结束它的写法（`]`、若干个 `=`、`]`）。
+    long_bracket: Option<String>,
     /// 位于三引号字符串内。
     docstring: bool,
     /// 位于 Markdown 的围栏代码块内。
@@ -370,16 +401,26 @@ impl Skip {
             return self.fence;
         }
 
-        // 只跟踪语言的第一种块注释写法，其余写法很少出现在符号所在的行附近。
-        if let Some(&(open, close)) = language.block_comments.first() {
-            if self.block_comment {
-                self.block_comment = !content.contains(close);
-                return true;
-            }
+        if let Some(close) = self.block_comment {
+            self.block_comment = (!content.contains(close)).then_some(close);
+            return true;
+        }
+        for &(open, close) in language.block_comments {
             if let Some(rest) = trimmed.strip_prefix(open) {
-                self.block_comment = !rest.contains(close);
+                self.block_comment = (!rest.contains(close)).then_some(close);
                 return true;
             }
+        }
+
+        if let Some(comment) = language.long_brackets {
+            if let Some(close) = &self.long_bracket {
+                if content.contains(close.as_str()) {
+                    self.long_bracket = None;
+                }
+                return true;
+            }
+            // 开头所在的行按其余规则处理：`local text = [[` 是定义，`--[[` 是注释。
+            self.long_bracket = long_bracket_left_open(content, comment);
         }
 
         if language.triple_quotes {
@@ -400,8 +441,47 @@ impl Skip {
     }
 }
 
+/// `content` 中有长括号的开头（`[`、若干个 `=`、`[`）而没有在本行结束时，返回结束它的写法。
+///
+/// 引号中的内容除外；行注释 `comment` 之后只有紧跟的长括号是开头，其余到行尾都是注释。
+fn long_bracket_left_open(content: &str, comment: &str) -> Option<String> {
+    let bytes = content.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() {
+        if let quote @ (b'"' | b'\'') = bytes[at] {
+            at += 1;
+            while at < bytes.len() && bytes[at] != quote {
+                at += 1 + usize::from(bytes[at] == b'\\');
+            }
+            at += 1;
+            continue;
+        }
+        let rest = &content[at..];
+        let commented = rest.starts_with(comment);
+        let open = at + if commented { comment.len() } else { 0 };
+        let after = &content[open..];
+        let level = after.strip_prefix('[').map(|inner| {
+            let level = inner.bytes().take_while(|&b| b == b'=').count();
+            (level, inner[level..].starts_with('['))
+        });
+        match level {
+            Some((level, true)) => {
+                let close = format!("]{}]", "=".repeat(level));
+                let body = open + level + 2;
+                match content[body..].find(&close) {
+                    Some(end) => at = body + end + close.len(),
+                    None => return Some(close),
+                }
+            }
+            _ if commented => return None,
+            _ => at += rest.chars().next().map_or(1, char::len_utf8),
+        }
+    }
+    None
+}
+
 /// 是否是 C 系语言（C、C++、Objective-C）。
-fn is_c_family(language: &Language) -> bool {
+pub(super) fn is_c_family(language: &Language) -> bool {
     matches!(language.id, "c" | "cpp" | "objective-c" | "objective-cpp")
 }
 
@@ -619,6 +699,21 @@ fn recognize(
     };
 
     match language.id {
+        "jai" => {
+            let caps = JAI_DECL.captures(content)?;
+            let kind = if caps.name("ty").is_some() {
+                SymbolKind::Type
+            } else if caps.name("proc").is_some() {
+                SymbolKind::Function
+            } else if caps.name("module").is_some() {
+                SymbolKind::Module
+            } else if indent == 0 {
+                SymbolKind::Variable
+            } else {
+                return None;
+            };
+            return found(&caps, kind);
+        }
         "markdown" => {
             let caps = HEADING.captures(content)?;
             let level = caps["hashes"].len();

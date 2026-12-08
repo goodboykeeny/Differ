@@ -16,12 +16,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use notify::event::EventKind;
 use notify::{RecommendedWatcher, RecursiveMode, Watcher as _};
 
-use crate::workspace::tree::HIDDEN;
-
 /// 一批变化最多记录的路径数（个）。
 ///
 /// 超过该数量时不再逐个记录，改为重新扫描整个目录（切换分支、`npm install` 等一次改动成千上万个
-/// 文件的情况）。该值为经验值。
+/// 文件的情况）。该值取自调参。
 const MAX_PATHS: usize = 4096;
 
 /// 一批累积的文件系统变化。
@@ -33,11 +31,16 @@ pub struct Changes {
     ///
     /// 为 `true` 时 `paths` 不完整（此后的路径不再记录），调用方应当整个重新扫描，不依赖 `paths`。
     pub rescan: bool,
-    /// 某个 `.git` 里的 `HEAD`、`index`、`packed-refs` 或 `refs/` 是否变了：提交、暂存、
-    /// 切换分支等操作，Git 模块据此刷新。
+    /// 某个 `.git` 本身，或其中的 `HEAD`、`index`、`packed-refs`、`refs/` 是否变了：提交、
+    /// 暂存、切换分支以及新建、删除仓库等操作，Git 模块据此刷新或重新查找仓库。
     ///
     /// 这些路径不在 `paths` 里。
     pub git: bool,
+    /// 某个 `.git` 本身是否变了（新建、删除仓库）；为 `true` 时 `git` 同样为 `true`。
+    ///
+    /// 只有这类变化和 `rescan` 会使打开的目录中的仓库增加或减少，其余的 `git` 变化只涉及已有
+    /// 仓库的状态。
+    pub repository: bool,
 }
 
 impl Changes {
@@ -52,6 +55,7 @@ struct Pending {
     paths: HashSet<PathBuf>,
     rescan: bool,
     git: bool,
+    repository: bool,
     /// 是否超出了系统允许的监视数量且尚未告知用户。
     limit: bool,
     /// 在打开的目录之外另外监视的公共 Git 目录。
@@ -67,6 +71,7 @@ impl Pending {
         for path in paths {
             if git_state(&path) {
                 self.git = true;
+                self.repository |= path.file_name() == Some(std::ffi::OsStr::new(".git"));
             } else if (self.git_dir.as_ref()).is_some_and(|dir| path.starts_with(dir)) {
                 // 公共 Git 目录里的其他文件不是打开的目录里的东西。
             } else if !self.rescan && !hidden(base, &path) {
@@ -102,6 +107,15 @@ pub struct Watcher {
     root: PathBuf,
     pending: Arc<Mutex<Pending>>,
     inner: Inner,
+}
+
+/// 链接 `link` 指向的目录 `real` 是否大到不能整棵监视：它包含链接自己（指向上级目录），或
+/// 包含主目录 `home`。这样的链接只监视它的这一层。
+///
+/// 整棵监视在有的系统上要给每个子目录登记一次：指向上级目录、主目录或根目录的链接会把整棵
+/// 树都登记上，占满系统的监视名额。
+fn is_wide(link: &Path, real: &Path, home: Option<&Path>) -> bool {
+    link.starts_with(real) || home.is_some_and(|home| home.starts_with(real))
 }
 
 impl Watcher {
@@ -151,23 +165,50 @@ impl Watcher {
         let pending = Arc::new(Mutex::new(Pending::default()));
         let shared = Arc::clone(&pending);
         let base = root.to_path_buf();
+        // `root` 是符号链接时，有的系统按它指向的真实路径报告变化：换回链接下的路径，文件树
+        // 中的各行都在链接下面。
+        let real = winc_config::files::canonicalize(root).ok();
+        let real = real.filter(|real| real != root);
+        // 监视真实路径：不跟随链接时，监视链接本身收不到它指向的目录中的变化。
+        let watched = real.clone().unwrap_or_else(|| root.to_path_buf());
+        let home = crate::wsl::home_dir(root);
+        let home = home.and_then(|home| winc_config::files::canonicalize(home).ok());
+        let wide = (real.as_deref()).is_some_and(|real| is_wide(root, real, home.as_deref()));
+        let mode = match wide {
+            true => RecursiveMode::NonRecursive,
+            false => RecursiveMode::Recursive,
+        };
 
-        let mut inner =
-            notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+        // 不跟随符号链接：文件树不展开链接到的目录，监视它们只会多占监视名额；链接指向上级
+        // 目录时还会把整个上级目录树都监视上。
+        let config = notify::Config::default().with_follow_symlinks(false);
+        let mut inner = RecommendedWatcher::new(
+            move |event: notify::Result<notify::Event>| {
                 let mut pending = shared.lock().unwrap_or_else(PoisonError::into_inner);
                 match event {
                     Ok(event) if event.need_rescan() => pending.rescan = true,
                     // 打开、读取文件不算变化。
                     Ok(event) if matches!(event.kind, EventKind::Access(_)) => return,
-                    Ok(event) => pending.add_paths(&base, event.paths),
+                    Ok(event) => {
+                        let below = |path: PathBuf| match &real {
+                            Some(real) => match path.strip_prefix(real) {
+                                Ok(rest) if !path.starts_with(&base) => base.join(rest),
+                                _ => path,
+                            },
+                            None => path,
+                        };
+                        pending.add_paths(&base, event.paths.into_iter().map(below));
+                    }
                     Err(_) => pending.rescan = true,
                 }
                 if pending.wake_due() {
                     drop(pending);
                     wake();
                 }
-            })?;
-        inner.watch(root, RecursiveMode::Recursive)?;
+            },
+            config,
+        )?;
+        inner.watch(&watched, mode)?;
         Ok(Watcher {
             root: root.to_path_buf(),
             pending,
@@ -220,7 +261,7 @@ impl Watcher {
     }
 
     /// 让监视跟上当前仓库的公共 Git 目录 `dir`：不在打开的目录里时（附属工作树、打开的是仓库的
-    /// 子目录）另外监视它，提交、分支这些状态都记在那里。监视不了时打开的目录照常监视。
+    /// 子目录）另外监视它，提交、分支这些状态都记在那里。监视不了时打开的目录仍然监视。
     pub fn watch_git_dir(&mut self, dir: Option<&Path>) {
         let dir = dir.filter(|dir| !dir.starts_with(&self.root));
         // 系统监视器改动时要等监视线程回复，而监视线程送通知时要拿这把锁：改动之前先放开，否则两边
@@ -268,17 +309,28 @@ impl Watcher {
         paths.sort();
         let rescan = std::mem::take(&mut pending.rescan);
         let git = std::mem::take(&mut pending.git);
+        let repository = std::mem::take(&mut pending.repository);
         pending.woken = false;
-        Changes { paths, rescan, git }
+        Changes {
+            paths,
+            rescan,
+            git,
+            repository,
+        }
     }
 }
 
 /// `path` 是不是某个 `.git` 目录（打开的目录里可能有多个仓库）里记录仓库状态的文件：`HEAD`、
 /// `index`、`packed-refs`、`refs/` 下的文件，以及 `worktrees/<名字>/` 下各工作树自己的 `HEAD`、
-/// `index`。
+/// `index`；或者是 `.git` 本身。
 ///
+/// 新建仓库时 `.git` 中的文件可能在监视建立之前就已写好，因此 `.git` 本身的出现、消失也算。
 /// `index.lock` 这类临时文件不算，操作完成时正式的文件会再变一次。
 fn git_state(path: &Path) -> bool {
+    // `.git` 本身也是隐藏路径，在这里认出才不会被调用方的 `hidden` 丢弃。
+    if path.file_name() == Some(std::ffi::OsStr::new(".git")) {
+        return true;
+    }
     let Some(git_dir) = path.ancestors().find(|dir| dir.ends_with(".git")) else {
         return false;
     };
@@ -297,15 +349,12 @@ fn git_state(path: &Path) -> bool {
     }
 }
 
-/// `path` 是否位于文件树、⌘P 和全局搜索都忽略的目录中（如 `.git`，见 `HIDDEN`）。
+/// `path` 是否位于文件树、⌘P 和全局搜索都排除的条目中（如 `.git`，见
+/// [`winc_search::rules_for`]）。
 ///
 /// 版本库操作会在这些目录中一次改动大量文件，因此在收集阶段直接丢弃。
 fn hidden(root: &Path, path: &Path) -> bool {
-    path.strip_prefix(root).is_ok_and(|relative| {
-        relative
-            .components()
-            .any(|c| HIDDEN.contains(&c.as_os_str().to_string_lossy().as_ref()))
-    })
+    path.starts_with(root) && winc_search::rules_for(path).1.excludes_any(root, path)
 }
 
 #[cfg(test)]

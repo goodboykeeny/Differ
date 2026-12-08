@@ -16,6 +16,8 @@ use crate::app::workspace::watch::DiskBack;
 /// 状态栏右侧可点击的项。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatusItem {
+    /// 光标位置（十六进制视图中是偏移）：点击打开转到行（偏移）的输入条。
+    Position,
     /// 缩进：空格还是制表符，以及缩进宽度。
     Indent,
     /// 换行符：`LF` 或 `CRLF`。
@@ -24,20 +26,28 @@ pub enum StatusItem {
     Encoding,
     /// 文档的语言：手动改用别的语言（没保存过的文件选了语言才能格式化），或按文件名重新识别。
     Language,
-    /// 当前的仓库或工作树（有多个位置时才有）：点了弹出系统菜单切换。
+    /// 当前文档的语言服务器状态及菜单。
+    Lsp,
+    /// 当前的仓库或工作树（有多个位置时才有）：点击弹出系统菜单切换。
     Worktree,
-    /// Git 的当前分支：点了弹出系统菜单切换。
+    /// Git 的当前分支：点击弹出系统菜单切换。
     Branch,
     /// 终端面板的开关（终端模块开着时在设置按钮左边）。
     Terminal,
-    /// 连接远端主机的按钮（远程模块开着时在终端开关左边）：点了打开主机面板。
+    /// 另一侧终端面板的开关（该面板中有终端时在终端面板的开关左边）。
+    OtherTerminal,
+    /// Git 面板的开关（日志在 Git 面板中时在终端开关左边）。
+    GitPanel,
+    /// 连接远端主机的按钮（远程模块开着时在终端开关左边）：点击打开主机面板。
     Remote,
-    /// 设置按钮（始终在最右边）：点了打开设置。
+    /// 设置按钮（始终在最右边）：点击打开设置。
     Settings,
-    /// 后台检查找到了新版本：点了打开更新窗口。
+    /// 后台检查找到了新版本：点击打开更新窗口。
     Update,
     /// 只读开关：菜单中可把当前文件或全部文件设为只读，或恢复为可以编辑。
     ReadOnly,
+    /// 有未经查看即收起的警告或出错时的提醒：点击列出最近的提示。
+    Notices,
 }
 
 /// 返回状态栏上显示的缩进文案，例如「空格: 4」「制表符长度: 4」。
@@ -59,21 +69,40 @@ impl App {
         if item == StatusItem::Terminal {
             return self.click_terminal_button();
         }
+        if item == StatusItem::OtherTerminal {
+            return self.toggle_other_terminal_dock();
+        }
+        if item == StatusItem::GitPanel {
+            return self.click_git_panel_button();
+        }
         if item == StatusItem::Remote {
             return self.open_remote_picker();
         }
-        // 面板开着时点在面板外先关掉它（`click_picker`），再点一下才展开：点分支名就是开和关。
+        if item == StatusItem::Notices {
+            return self.open_notice_history();
+        }
+        // 面板开着时点在面板外先关掉它（`click_picker`），再点击一次才展开：点分支名就是开和关。
         if item == StatusItem::Branch {
             return self.open_branch_picker(crate::app::GitAnchor::Status);
         }
         if item == StatusItem::Settings {
             return self.open_settings();
         }
+        if item == StatusItem::Position {
+            return self.open_goto();
+        }
         if item == StatusItem::Update {
             #[cfg(target_os = "macos")]
             crate::macos::check_for_updates(true);
             #[cfg(not(target_os = "macos"))]
-            self.click_update();
+            self.update_now();
+            return;
+        }
+        // 服务器尚未启动时，点击重新弹出启用提示，其他状态弹出服务器菜单。
+        if item == StatusItem::Lsp
+            && let Some(id) = self.editor.active().map(|d| d.id)
+            && self.reoffer_lsp(id)
+        {
             return;
         }
         let Some(&(rect, _)) = self.hits.status.iter().find(|&&(_, i)| i == item) else {
@@ -87,11 +116,16 @@ impl App {
             (StatusItem::LineEnding, Some(id)) => MenuTarget::LineEnding(id),
             (StatusItem::Encoding, Some(id)) => MenuTarget::Encoding(id),
             (StatusItem::Language, Some(id)) => MenuTarget::Language(id),
+            (StatusItem::Lsp, Some(id)) => MenuTarget::Lsp(id),
             (StatusItem::ReadOnly, Some(id)) => MenuTarget::ReadOnly(id),
             (
-                StatusItem::Branch
+                StatusItem::Position
+                | StatusItem::Branch
                 | StatusItem::Terminal
+                | StatusItem::OtherTerminal
+                | StatusItem::GitPanel
                 | StatusItem::Remote
+                | StatusItem::Notices
                 | StatusItem::Settings
                 | StatusItem::Update,
                 _,
@@ -102,6 +136,9 @@ impl App {
             target,
             (rect.x - MENU_TITLE_INSET, rect.y),
         );
+        // 窗口内的菜单附在状态栏上方，不遮挡状态栏。
+        let bar = self.layout.status;
+        self.align_popup(rect.x, Some((bar.y, bar.bottom())));
     }
 
     /// 执行状态栏菜单中选中的 `command`；`id` 不再是当前文档时忽略。
@@ -138,16 +175,27 @@ impl App {
             MenuCommand::UseLanguage(i) => {
                 if let Some(&language) = winc_syntax::languages().get(i) {
                     self.use_language(language);
+                    self.update_state(move |state| state.remember_language(language.id));
+                    self.set_extension_language(Some(language));
                 }
             }
-            MenuCommand::UsePlainText => self.use_language(winc_syntax::detect("")),
+            MenuCommand::UsePlainText => {
+                self.use_language(winc_syntax::detect(""));
+                self.set_extension_language(None);
+            }
             MenuCommand::DetectLanguage => {
+                // 先取消扩展名所用的语言，再按文件名识别。
+                self.set_extension_language(None);
                 let name = self
                     .editor
                     .active()
                     .and_then(|d| d.path.as_deref()?.file_name());
-                if let Some(name) = name.and_then(|n| n.to_str()) {
-                    self.use_language(winc_syntax::detect(name));
+                if let Some(name) = name.and_then(|n| n.to_str()).map(str::to_owned) {
+                    self.use_language(winc_syntax::detect(&name));
+                    // 回到按文件名识别（含首行的 `#!`），现场与备份不再记下语言。
+                    if let Some(doc) = self.editor.active_mut() {
+                        doc.set_language(&name);
+                    }
                 }
             }
             _ => {}
@@ -220,6 +268,7 @@ impl App {
         match doc.finish_reopen_with_encoding(read) {
             Ok(true) => {
                 let damaged = doc.encoding == Encoding::Lossy;
+                self.sync_lsp_documents();
                 if self.editor.active().is_some_and(|d| d.id == id) {
                     self.caches.sticky_cache = None;
                     self.relayout();
@@ -227,7 +276,10 @@ impl App {
                     self.ensure_caret_visible();
                 }
                 if damaged {
-                    self.flash(t!("workspace-reopen-lossy", encoding = encoding.label()));
+                    self.flash(t!(
+                        "workspace-reopen-lossy",
+                        encoding = winc_editor::encoding::label(encoding)
+                    ));
                 }
             }
             Ok(false) => {}
@@ -313,6 +365,58 @@ impl App {
         self.request_redraw();
     }
 
+    /// 当前文档的扩展名内置规则认不出时，记下（`Some`）或取消（`None`）这个扩展名所用的语言，
+    /// 写入配置 `editor.extensionLanguages`。
+    ///
+    /// 当前文档随后也按扩展名识别，不再单独记下语言：之后为这个扩展名改选或取消时一起改。
+    fn set_extension_language(&mut self, language: Option<&'static winc_syntax::Language>) {
+        let name = (self.editor.active())
+            .and_then(|doc| winc_editor::file_name(doc.path.as_deref()?))
+            .map(String::from);
+        let Some((name, extension)) = name.and_then(|name| {
+            let extension = winc_syntax::unrecognized_extension(&name)?;
+            Some((name, extension))
+        }) else {
+            return;
+        };
+        let languages = &mut self.config.extension_languages;
+        let changed = match language {
+            Some(language) => {
+                languages
+                    .insert(extension, language.id.to_owned())
+                    .as_deref()
+                    != Some(language.id)
+            }
+            None => languages.remove(&extension).is_some(),
+        };
+        if changed {
+            self.extension_languages_changed();
+            self.save_config();
+        }
+        if let Some(doc) = self.editor.active_mut() {
+            doc.set_language(&name);
+        }
+    }
+
+    /// 按配置 `editor.extensionLanguages` 重新识别语言：没有手动选过语言、扩展名内置规则认不出的
+    /// 文档改用该扩展名现在所用的语言。
+    pub(in crate::app) fn extension_languages_changed(&mut self) {
+        install_extension_languages(&self.config);
+        for doc in &mut self.editor.documents {
+            let name = (doc.path.as_deref())
+                .and_then(winc_editor::file_name)
+                .map(String::from);
+            if let Some(name) = name
+                && doc.chosen_language().is_none()
+                && winc_syntax::unrecognized_extension(&name).is_some()
+            {
+                doc.set_language(&name);
+            }
+        }
+        self.relayout();
+        self.request_redraw();
+    }
+
     /// 执行命令面板中的「更改行尾序列」：弹出状态栏上的行尾菜单。
     pub(in crate::app) fn open_line_ending_menu(&mut self) {
         self.open_status_menu(StatusItem::LineEnding);
@@ -325,33 +429,10 @@ impl App {
     }
 }
 
-impl App {
-    /// 点了状态栏上的更新提示（macOS 以外的平台）：新版本已经准备好时重新启动，正在下载时不
-    /// 处理，否则开始下载安装。不由应用自己更新的安装改为打开下载页，Arch 包提示用 pacman 更新。
-    #[cfg(not(target_os = "macos"))]
-    fn click_update(&mut self) {
-        use crate::updates::Delivery;
-        use crate::winc::UpdateState;
-        let state = self.link.shared.update_state.borrow().clone();
-        match state {
-            UpdateState::Ready(_) => {
-                crate::updates::restart();
-                self.request_quit();
-            }
-            UpdateState::Downloading(..) => {}
-            _ => match crate::updates::delivery() {
-                Some(Delivery::Download) => {
-                    let page = crate::release_notes::downloads(winc_i18n::locale());
-                    if let Err(e) = crate::system::open_url(page) {
-                        self.flash(t!(
-                            "preview-markdown-link-open-failed",
-                            error = e.to_string()
-                        ));
-                    }
-                }
-                Some(Delivery::Pacman) => self.flash(t!("workspace-status-update-pacman")),
-                _ => crate::updates::install(),
-            },
-        }
-    }
+/// 把配置 `config` 中扩展名所用的语言交给语法高亮，此后按文件名识别语言时都按它识别。
+pub(crate) fn install_extension_languages(config: &winc_config::Config) {
+    let pairs = config.extension_languages.iter();
+    winc_syntax::set_extension_languages(
+        pairs.map(|(extension, id)| (extension.as_str(), id.as_str())),
+    );
 }

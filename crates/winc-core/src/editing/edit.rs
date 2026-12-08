@@ -5,6 +5,7 @@
 //! 恢复删除的文本。
 
 mod history;
+mod rebase;
 
 pub use history::*;
 
@@ -46,6 +47,9 @@ pub enum EditKind {
     Typing,
     /// 其他编辑，各自是独立的撤销单元。
     Other,
+    /// 整体换成了另一份文本：事务不记录修改的文字，撤销、重做时由调用方换回自己保存的文本（见
+    /// [`Restored::replaced`]）。总是独立的撤销单元。
+    Replaced,
 }
 
 /// 一次用户操作产生的全部修改，以及操作前后的选区。
@@ -89,6 +93,20 @@ impl Transaction {
             version: 0,
             bytes: 0,
         }
+    }
+
+    /// 整体替换（[`EditKind::Replaced`]）：选区从 `before` 变为 `after`，调用方为撤销保存的
+    /// 文本占用 `held` 字节，计入撤销栈的内存上限。
+    pub fn replaced(before: Selection, after: Selection, held: usize) -> Self {
+        Self {
+            bytes: held,
+            ..Self::new(Vec::new(), before, after, EditKind::Replaced)
+        }
+    }
+
+    /// 是整体替换（[`EditKind::Replaced`]）时返回版本号。
+    fn replaced_version(&self) -> Option<u64> {
+        (self.kind == EditKind::Replaced).then_some(self.version)
     }
 
     /// 按顺序应用全部修改。
@@ -242,6 +260,23 @@ pub fn delete_to_line_start(text: &impl Lines, selection: Selection) -> Option<T
     delete_range(text, selection, from, pos)
 }
 
+/// 返回删除到行尾的事务。
+///
+/// 有选区时删除选区；光标已在行尾时删除换行符，与下一行相接。
+pub fn delete_to_line_end(text: &impl Lines, selection: Selection) -> Option<Transaction> {
+    if !selection.is_empty() {
+        return delete_range(text, selection, selection.from(), selection.to());
+    }
+    let pos = selection.head;
+    let end = text.line_end(text.line_of(pos));
+    let to = if pos >= end {
+        movement::next_grapheme(text, pos)
+    } else {
+        end
+    };
+    delete_range(text, selection, pos, to)
+}
+
 /// 返回向后删除一个字素（`word` 为真时删除一个词）的事务；有选区时删除选区。
 pub fn delete_forward(text: &impl Lines, selection: Selection, word: bool) -> Option<Transaction> {
     if !selection.is_empty() {
@@ -304,6 +339,33 @@ pub fn newline(text: &impl Lines, selection: Selection, options: &EditOptions<'_
 
     let mut transaction = replace_selection(text, selection, &inserted, EditKind::Other);
     transaction.after = Selection::point(caret);
+    transaction
+}
+
+/// 返回在选区覆盖的行下方（`below` 为真）或上方开一个新行的事务，光标移到新行，不拆分当前行。
+///
+/// 下方的新行同回车（[`newline`]）一样沿用缩进、必要时多缩进一级；上方的新行沿用当前行的缩进。
+pub fn open_line(
+    text: &impl Lines,
+    selection: Selection,
+    below: bool,
+    options: &EditOptions<'_>,
+) -> Transaction {
+    let (first, last) = selected_lines(text, selection);
+    let mut transaction = if below {
+        newline(text, Selection::point(text.line_end(last)), options)
+    } else {
+        let start = text.line_start(first);
+        let indent: String = (text.line_content(first).slice().chars())
+            .take_while(|&c| c == ' ' || c == '\t')
+            .collect();
+        let inserted = format!("{indent}{}", options.line_ending);
+        let mut transaction =
+            replace_selection(text, Selection::point(start), &inserted, EditKind::Other);
+        transaction.after = Selection::point(start + indent.chars().count());
+        transaction
+    };
+    transaction.before = selection;
     transaction
 }
 
@@ -841,6 +903,53 @@ pub fn copy_lines(
         after,
         EditKind::Other,
     )
+}
+
+/// 返回把选区的文字拖放到位置 `at`（字符偏移）的事务：`copy` 为真时复制，否则移动；选区落在
+/// 放下的文字上。
+///
+/// 移动在一次事务中先删除原处、再插入新处，撤销一次即恢复。选区为空、放在选区之内，或移动到
+/// 选区的两端（文字不动）时返回 `None`。
+pub fn drop_text(
+    text: &impl Lines,
+    selection: Selection,
+    at: usize,
+    copy: bool,
+) -> Option<Transaction> {
+    let (from, to) = (selection.from(), selection.to());
+    let inside = if copy {
+        from < at && at < to
+    } else {
+        (from..=to).contains(&at)
+    };
+    if from == to || inside || at > text.end_pos() {
+        return None;
+    }
+    let dragged = text.substring(from, to);
+    let len = dragged.chars().count();
+    let insert = |start: usize| Change {
+        start,
+        removed: String::new(),
+        inserted: dragged.clone(),
+    };
+    let (changes, start) = if copy {
+        (vec![insert(at)], at)
+    } else {
+        // 插入点在原处之后时，删除原处后它前移了 `len` 个字符。
+        let start = if at > to { at - len } else { at };
+        let remove = Change {
+            start: from,
+            removed: dragged.clone(),
+            inserted: String::new(),
+        };
+        (vec![remove, insert(start)], start)
+    };
+    Some(Transaction::new(
+        changes,
+        selection,
+        Selection::new(start, start + len),
+        EditKind::Other,
+    ))
 }
 
 /// 返回删除当前行（或选区覆盖的行，含换行符）的事务；没有可删内容时返回 `None`。

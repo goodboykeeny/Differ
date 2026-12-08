@@ -141,6 +141,32 @@ fn copies_files_and_folders_without_overwriting() {
 }
 
 #[test]
+fn download_into_copies_a_tree_and_names_a_missing_source() {
+    let dir = scratch("download-into");
+    let src = dir.join("project");
+    fs::create_dir_all(src.join("nested")).unwrap();
+    fs::write(src.join("a.txt"), "a").unwrap();
+    fs::write(src.join("nested/b.txt"), "b").unwrap();
+    let dest = dir.join("dest");
+    fs::create_dir(&dest).unwrap();
+
+    let outcome = download_into(std::slice::from_ref(&src), &dest, &Copying::default());
+    assert!(outcome.failed.is_none());
+    assert!(outcome.skipped.is_empty());
+    assert_eq!(outcome.done, [dest.join("project")]);
+    assert_eq!(
+        fs::read_to_string(dest.join("project/nested/b.txt")).unwrap(),
+        "b"
+    );
+
+    let missing = dir.join("gone.txt");
+    let outcome = download_into(std::slice::from_ref(&missing), &dest, &Copying::default());
+    let (name, error) = outcome.failed.unwrap();
+    assert_eq!(name, "gone.txt");
+    assert_eq!(error.kind(), io::ErrorKind::NotFound);
+}
+
+#[test]
 fn markdown_links_are_relative_and_escaped() {
     let dir = scratch("links");
     let docs = dir.join("docs");
@@ -283,4 +309,13 @@ fn link_targets_need_brackets_only_when_ambiguous() {
     assert!(needs_brackets("<a.png"));
     assert_eq!(escape_link_path("a <b>.png"), r"<a \<b\>.png>");
     assert_eq!(escape_brackets("a[1]"), r"a\[1\]");
+}
+
+#[test]
+fn link_segments_escape_what_would_end_the_address() {
+    assert_eq!(link_segment("guide.md"), "guide.md");
+    assert_eq!(link_segment("中文 文档"), "中文%20文档");
+    assert_eq!(link_segment("a(1)#2?.md"), "a%281%29%232%3F.md");
+    assert_eq!(link_segment("50%<b>"), "50%25%3Cb%3E");
+    assert_eq!(link_segment("a\\b\u{3000}"), "a%5Cb%E3%80%80");
 }

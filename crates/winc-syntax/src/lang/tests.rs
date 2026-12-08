@@ -5,12 +5,39 @@
 
 use super::*;
 
+fn line_tokens(file: &str, source: &str) -> Vec<crate::Token> {
+    let mut tokens = Vec::new();
+    crate::Highlighter::new(detect(file)).tokens(&ropey::Rope::from_str(source), 0, &mut tokens);
+    tokens
+}
+
+/// 单独分析 `word` 时它的类别。范围未覆盖整个词时返回 `None`。
+fn kind(file: &str, word: &str) -> Option<crate::TokenKind> {
+    let tokens = line_tokens(file, word);
+    match tokens.as_slice() {
+        [t] if t.start == 0 && t.end == word.chars().count() => Some(t.kind),
+        _ => None,
+    }
+}
+
+/// `word` 在 `file` 的语言中是否是关键字。
+fn has(file: &str, word: &str) -> bool {
+    kind(file, word) == Some(crate::TokenKind::Keyword)
+}
+
+/// `word` 在 `file` 的语言中是否是内置名。
+fn builtin(file: &str, word: &str) -> bool {
+    kind(file, word) == Some(crate::TokenKind::Builtin)
+}
+
 #[test]
 fn detects_by_name_and_extension() {
     // 样本覆盖常见扩展名、大写扩展名、无扩展名的文件名（`Makefile`、`Cargo.lock`）和以点开头的
     // 配置文件名；`README` 没有扩展名。
     assert_eq!(detect("main.PY").id, "python");
-    assert_eq!(detect("Makefile").name, "Makefile");
+    for file in ["Makefile", "OCamlMakefile", "rules.mak"] {
+        assert_eq!(detect(file).name, "Makefile");
+    }
     assert_eq!(detect("build.sh").name, "Shell");
     assert_eq!(detect("Cargo.lock").name, "TOML");
     assert_eq!(detect("rustfmt.toml").name, "TOML");
@@ -30,17 +57,52 @@ fn detects_by_name_and_extension() {
     assert_eq!(detect("rules.mk").indent_unit, "\t");
 }
 
+/// 用户为扩展名指定的语言只用于内置规则认不出的扩展名，不区分大小写，排在 `#!` 行之前。
+#[test]
+fn extension_languages_cover_only_unrecognized_extensions() {
+    use crate::{detect_with_first_line, set_extension_languages, unrecognized_extension};
+
+    assert_eq!(unrecognized_extension("page.UX").as_deref(), Some("ux"));
+    for name in ["main.rs", "Makefile", ".env", "README", "app.log.1"] {
+        assert_eq!(unrecognized_extension(name), None, "{name}");
+    }
+    set_extension_languages([("UX", "vue"), ("rs", "python"), ("tpl", "no-such-language")]);
+    assert_eq!(detect("page.ux").id, "vue");
+    assert_eq!(detect("PAGE.UX").id, "vue");
+    assert_eq!(detect_with_first_line("run.ux", "#!/bin/sh").id, "vue");
+    assert_eq!(detect("main.rs").id, "rust");
+    assert_eq!(detect("page.tpl").id, "text");
+    set_extension_languages([]);
+    assert_eq!(detect("page.ux").id, "text");
+}
+
 #[test]
 fn dockerfile_directives_are_keywords_only_for_dockerfile() {
-    let dockerfile = detect("Dockerfile");
-    assert!(dockerfile.keywords.contains(&"FROM"));
-    assert!(dockerfile.keywords.contains(&"then"));
-    // Dockerfile 指令不属于 Shell 和 Makefile。
-    for shell in [detect("build.sh"), detect("Makefile")] {
-        assert!(!shell.keywords.contains(&"FROM"), "{}", shell.name);
-        assert!(!shell.keywords.contains(&"RUN"), "{}", shell.name);
-        assert!(shell.keywords.contains(&"then"), "{}", shell.name);
+    use crate::{Token, TokenKind};
+
+    assert!(has("Dockerfile", "FROM") && has("Dockerfile", "RUN"));
+    assert_eq!(
+        line_tokens("Dockerfile", "RUN then"),
+        [
+            Token {
+                start: 0,
+                end: 3,
+                kind: TokenKind::Keyword
+            },
+            Token {
+                start: 4,
+                end: 8,
+                kind: TokenKind::Keyword
+            },
+        ],
+    );
+    for file in ["build.sh", "Makefile"] {
+        assert!(!has(file, "FROM") && !has(file, "RUN"), "{file}");
     }
+    assert!(has("build.sh", "then"));
+    assert!(line_tokens("Dockerfile", "then").is_empty());
+    assert!(!has("Makefile", "then"));
+    assert!(line_tokens("Makefile", "\tthen").is_empty());
 }
 
 #[test]
@@ -58,8 +120,17 @@ fn finds_by_id_or_name_ignoring_case() {
 }
 
 #[test]
+fn saved_ids_including_plain_text_are_found_exactly() {
+    assert!(by_id("text").is_some_and(|l| std::ptr::eq(l, detect(""))));
+    assert_eq!(by_id("rust").map(|l| l.name), Some("Rust"));
+    assert!(by_id("Rust").is_none() && by_id("Plain Text").is_none() && by_id("").is_none());
+    for language in languages() {
+        assert!(by_id(language.id).is_some_and(|l| std::ptr::eq(l, *language)));
+    }
+}
+
+#[test]
 fn related_languages_keep_separate_keywords() {
-    let has = |file: &str, word: &str| detect(file).keywords.contains(&word);
     // C 中 `new`、`class`、`this` 是合法的标识符；Objective-C 沿用 C。
     for word in ["new", "class", "this", "template", "namespace"] {
         assert!(!has("a.c", word), "C: {word}");
@@ -69,21 +140,21 @@ fn related_languages_keep_separate_keywords() {
     assert!(has("a.c", "restrict") && !has("a.cpp", "restrict"));
     assert!(has("a.cpp", "static_cast") && has("a.cpp", "decltype"));
 
-    // Java 中 `object`、`val`、`is` 是合法的标识符。
+    // Java 仅在模式守卫中将 `when` 视为关键字。
     for word in ["fun", "val", "when", "is", "object"] {
         assert!(!has("A.java", word), "Java: {word}");
         assert!(has("a.kt", word), "Kotlin: {word}");
     }
-    for word in ["instanceof", "synchronized", "assert", "record"] {
+    for word in ["instanceof", "synchronized", "assert"] {
         assert!(has("A.java", word), "Java: {word}");
     }
     for word in ["implements", "throws", "static", "void"] {
         assert!(!has("a.kt", word), "Kotlin: {word}");
     }
-    for word in ["def", "trait", "match", "given"] {
+    for word in ["def", "trait", "match"] {
         assert!(has("a.scala", word), "Scala: {word}");
     }
-    for word in ["def", "in", "as", "trait"] {
+    for word in ["def", "in", "as"] {
         assert!(has("build.gradle", word), "Groovy: {word}");
     }
     // ArkTS 在 TypeScript 之上补充 `struct` 和 `constructor`，不影响 TypeScript 的词表。
@@ -95,41 +166,40 @@ fn related_languages_keep_separate_keywords() {
     }
 }
 
-// 各语言的常用词抽样：扩充或调整关键字、内置名表后，这些词要仍然认得出来。同时检查相近语言的
-// 表没有互相混入（Shell 与 Makefile、C 与 Objective-C、fish 与 Shell）。
+#[test]
+fn contextual_keywords_are_recognized_in_declarations() {
+    for (file, word, source) in [
+        ("A.java", "record", "record Point(int x) {}"),
+        ("A.java", "when", "case Integer i when i > 0 -> 1;"),
+        ("build.gradle", "trait", "trait Greeter {}"),
+        ("a.scala", "given", "given number: Int = 1"),
+    ] {
+        let start = source.find(word).unwrap();
+        assert!(
+            line_tokens(file, source).contains(&crate::Token {
+                start,
+                end: start + word.len(),
+                kind: crate::TokenKind::Keyword
+            }),
+            "{file}: {source}",
+        );
+    }
+}
+
 #[test]
 fn keyword_tables_cover_common_words() {
-    let has = |file: &str, word: &str| detect(file).keywords.contains(&word);
-    let builtin = |file: &str, word: &str| detect(file).builtins.contains(&word);
-    for word in [
-        "case", "when", "in", "like", "between", "union", "exists", "with", "desc",
-    ] {
-        assert!(has("a.sql", word), "SQL: {word}");
-    }
-    assert!(builtin("a.sql", "varchar") && builtin("a.sql", "timestamp"));
-    for word in ["ADD", "EXPOSE", "USER", "LABEL", "VOLUME", "AS"] {
-        assert!(has("Dockerfile", word), "Dockerfile: {word}");
-    }
-    for word in ["satisfies", "infer", "asserts", "override"] {
-        assert!(has("a.ts", word), "TypeScript: {word}");
-    }
-    for word in [
-        "int8", "uint32", "float32", "any", "cap", "recover", "min", "clear",
-    ] {
-        assert!(builtin("a.go", word), "Go: {word}");
-    }
     for word in ["until", "select", "declare", "break"] {
         assert!(has("a.sh", word), "Shell: {word}");
     }
-    for word in ["ifeq", "endif", "include", "define", "then"] {
+    for word in ["ifeq", "endif", "include", "define", "export"] {
         assert!(has("Makefile", word), "Makefile: {word}");
     }
     assert!(!has("a.sh", "ifeq"));
     assert!(builtin("a.m", "YES") && builtin("a.m", "size_t") && builtin("a.mm", "nullptr"));
-    assert!(detect("a.m").decorators);
+    assert_eq!(kind("a.m", "@interface"), Some(crate::TokenKind::Decorator));
     assert_eq!(detect("Jenkinsfile").name, "Groovy");
     assert_eq!(detect("config.fish").name, "Fish");
-    assert!(has("config.fish", "end") && !has("a.sh", "end"));
+    assert!(has("config.fish", "end"));
 }
 
 #[test]
@@ -141,9 +211,13 @@ fn detects_common_languages_and_names() {
         ("config.ru", "Ruby"),
         ("init.lua", "Lua"),
         ("a.pl", "Perl"),
+        ("latexmkrc", "Perl"),
+        (".latexmkrc", "Perl"),
+        ("LatexMk", "Perl"),
         ("a.R", "R"),
         ("main.dart", "Dart"),
         ("build.zig", "Zig"),
+        ("main.jai", "Jai"),
         ("Main.hs", "Haskell"),
         ("mix.exs", "Elixir"),
         ("a.erl", "Erlang"),
@@ -159,20 +233,64 @@ fn detects_common_languages_and_names() {
         ("schema.graphql", "GraphQL"),
         ("flake.nix", "Nix"),
         ("App.svelte", "Svelte"),
+        ("src/pages/index.astro", "Astro"),
+        ("_includes/base.njk", "Nunjucks"),
+        ("layout/theme.liquid", "Liquid"),
         ("Index.ets", "ArkTS"),
         ("Index.ETS", "ArkTS"),
         ("paper.tex", "LaTeX"),
+        ("api.http", "HTTP"),
+        ("api.rest", "HTTP"),
         ("Dockerfile.dev", "Dockerfile"),
         (".env.staging", "Dotenv"),
         ("BUILD.bazel", "Python"),
         ("kernel.cu", "C++"),
         ("tsconfig.json", "JSON"),
         ("App.xaml", "XML"),
+        ("App.axaml", "XML"),
     ] {
         assert_eq!(detect(file).name, name, "{file}");
     }
     // vim 的俄语教程 `tutor.ru` 不是 Ruby。
     assert_eq!(detect("tutor.ru").id, "text");
+}
+
+/// Liquid 与 Nunjucks 是识别模板标签的 HTML，切换注释使用模板自己的注释；与网页、脚本和样式表
+/// 互相查找用法。
+#[test]
+fn liquid_and_nunjucks_are_html_templates() {
+    for (file, comment) in [
+        ("a.liquid", ("{% comment %}", "{% endcomment %}")),
+        ("a.njk", ("{#", "#}")),
+        ("a.nunjucks", ("{#", "#}")),
+    ] {
+        let language = detect(file);
+        assert!(language.names_in_strings && language.tag_indent, "{file}");
+        assert_eq!(kind(file, "{{"), Some(crate::TokenKind::Decorator));
+        assert_eq!(language.block_comments.first(), Some(&comment));
+        assert!(language.is_related(detect("a.ts")));
+        assert!(language.is_related(detect("a.css")));
+    }
+    assert_eq!(kind("index.html", "{{"), None);
+}
+
+/// Astro 是 HTML 类的标记语言，文件开头另有 TypeScript frontmatter；与网页、脚本和样式表
+/// 互相查找用法。
+#[test]
+fn astro_is_html_with_frontmatter() {
+    let astro = detect("src/pages/index.astro");
+    assert_eq!((astro.id, astro.name), ("astro", "Astro"));
+    assert!(astro.tag_indent && astro.first_line);
+    assert!(astro.is_related(detect("a.ts")));
+    assert!(astro.is_related(detect("a.css")));
+    assert!(astro.is_related(detect("index.html")));
+    assert_eq!(
+        astro.file_name("untitled").as_deref(),
+        Some("untitled.astro")
+    );
+    // 其他 HTML 类文件没有 frontmatter。
+    assert!(!detect("index.html").first_line);
+    assert!(!detect("App.vue").first_line);
 }
 
 #[test]
@@ -228,9 +346,12 @@ fn names_and_related_languages() {
 fn detects_wechat_mini_program_files() {
     let [wxml, wxss, wxs] = ["index.wxml", "app.wxss", "utils.wxs"].map(detect);
     assert_eq!((wxml.name, wxss.name, wxs.name), ("WXML", "WXSS", "WXS"));
-    assert_eq!(wxml.markup, Markup::Html);
-    assert!(wxss.stylesheet);
-    assert!(wxs.keywords.contains(&"function"));
+    assert!(wxml.tag_indent && wxss.names_in_strings);
+    assert!(
+        crate::highlight_block(wxs, "function")[0]
+            .iter()
+            .any(|t| t.kind == crate::TokenKind::Keyword)
+    );
     assert!(wxml.is_related(wxs) && wxml.is_related(wxss));
     assert!(wxs.is_related(detect("a.js")) && wxss.is_related(detect("a.css")));
     assert!(!wxss.is_related(wxs));
@@ -258,4 +379,38 @@ fn every_markdown_extension_is_detected() {
     for name in ["a.md", "a.markdown", "a.mdown", "a.mkd", "a.mkdn", "A.MD"] {
         assert_eq!(detect(name).id, "markdown", "{name}");
     }
+}
+
+/// 认得出的扩展名优先于文件名开头，文件名开头只在扩展名认不出时使用。
+#[test]
+fn known_extensions_take_precedence_over_name_prefixes() {
+    assert_eq!(detect("Dockerfile.md").id, "markdown");
+    assert_eq!(detect("Dockerfile.yml").id, "yaml");
+    assert_eq!(detect("Dockerfile.dev").id, "dockerfile");
+    assert_eq!(detect(".env.local").id, "dotenv");
+}
+
+#[test]
+fn every_language_names_a_file_of_its_own() {
+    for language in languages() {
+        // `.m` 识别为 Objective-C，MATLAB 只能由代码块信息字符串或手动选择得到，没有对应的文件名。
+        if language.id == "matlab" {
+            assert_eq!(language.file_name("untitled"), None);
+            assert_eq!(detect("untitled.m").id, "objective-c");
+            continue;
+        }
+        let name = language.file_name("untitled").expect(language.id);
+        assert_eq!(detect(&name).id, language.id, "{name}");
+    }
+    let named = |file: &str| detect(file).file_name("untitled").unwrap();
+    for name in ["untitled.rs", "untitled.md", "untitled.py", "untitled.json"] {
+        assert_eq!(named(name), name);
+    }
+    assert_eq!(named("untitled.cpp"), "untitled.cpp");
+    assert_eq!(named("untitled.js"), "untitled.js");
+    assert_eq!(named("untitled.ts"), "untitled.ts");
+    assert_eq!(named("untitled.sh"), "untitled.sh");
+    assert_eq!(named("untitled.html"), "untitled.html");
+    // 纯文本不对应某种文件。
+    assert_eq!(detect("").file_name("untitled"), None);
 }

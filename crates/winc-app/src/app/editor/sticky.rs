@@ -103,7 +103,7 @@ impl App {
         }
         let max = self.sticky_max();
         let tab_width = self.editor.active_tab_width();
-        let Some(doc) = self.editor.active_mut().filter(|d| d.shows_text()) else {
+        let Some(doc) = self.editor.active().filter(|d| d.shows_text()) else {
             return Vec::new();
         };
         // 顶部显示的文件行：有折叠时行号不连续；自动换行时一行的每个显示行各产生一项，
@@ -127,10 +127,19 @@ impl App {
                     == (doc.id, doc.revision, &rows, partial, max, tab_width)
         });
         if !fresh {
-            let (scopes, settled) = doc.sticky_scopes(&rows, partial, max, tab_width);
+            let (id, revision) = (doc.id, doc.revision);
+            let (scopes, settled) = match self.lsp_sticky(doc, &rows, partial, max) {
+                Some(scopes) => (scopes, true),
+                None => {
+                    let Some(doc) = self.editor.active_mut() else {
+                        return Vec::new();
+                    };
+                    doc.sticky_scopes(&rows, partial, max, tab_width)
+                }
+            };
             self.caches.sticky_cache = Some(StickyCache {
-                id: doc.id,
-                revision: doc.revision,
+                id,
+                revision,
                 rows,
                 partial,
                 max,
@@ -168,11 +177,13 @@ impl App {
 
     /// 返回窗口坐标 (`x`, `y`)（逻辑像素）处固定的行；该处不是固定行时返回 `None`。
     ///
-    /// 固定行的位置取自上一次绘制时记录的 `self.hits.sticky`。
+    /// 固定行的位置取自上一次绘制时记录的 `self.hits.sticky`。该表不区分窗格，只对显示文字的
+    /// 文档有效：其他文档读到的只可能是另一窗格的固定行。
     pub(in crate::app) fn sticky_at(&self, x: f32, y: f32) -> Option<StickyRow> {
         let text = self.layout.text;
         let editor = self.layout.editor;
-        if !editor.contains(x, y)
+        if !self.active_shows_text()
+            || !editor.contains(x, y)
             || x >= editor.right() - SCROLLBAR_HIT
             || self.layout.search.contains(x, y)
         {
@@ -195,7 +206,7 @@ impl App {
     /// 光标移到该行中被点击的列，并滚动到该行的原位置，使该行正好位于外层固定行之下。
     pub(in crate::app) fn click_sticky(&mut self, row: StickyRow, x: f32) {
         let tab_width = self.editor.active_tab_width();
-        let origin = self.layout.text.x + TEXT_PAD;
+        let origin = self.layout.text.x + self.text_pad();
         let cell = self.metrics.cell;
         let max = self.max_scroll_line();
         let Some(doc) = self.editor.active_mut() else {

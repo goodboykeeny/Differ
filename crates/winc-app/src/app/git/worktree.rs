@@ -15,6 +15,43 @@ use super::branch::{Then, local_name};
 use crate::app::NoticeKind;
 use crate::app::{AlertButton, App, UserEvent};
 
+/// 返回工作树路径的显示文本，发行版路径使用斜杠。
+pub(crate) fn worktree_display_path(path: &Path, root: Option<&Path>) -> String {
+    let text = winc_editor::display_path(path, root);
+    if winc_editor::wsl::locate_here(path).is_some() {
+        text.replace('\\', "/")
+    } else {
+        text
+    }
+}
+
+/// 返回工作树位置中分支名称占位符之前的目录。
+pub(crate) fn worktree_location_prefix(path: &Path) -> String {
+    let separator = if winc_editor::git::runs_here(path) {
+        std::path::MAIN_SEPARATOR
+    } else {
+        '/'
+    };
+    directory_prefix(worktree_display_path(path, None), separator)
+}
+
+/// 给显示的目录补上末尾分隔符。
+/// Windows 路径允许两种斜杠，沿用文本中最后出现的分隔符以保持相邻写法一致。
+fn directory_prefix(mut text: String, separator: char) -> String {
+    let separator = if separator == '\\' {
+        text.chars()
+            .rev()
+            .find(|&ch| ch == '\\' || ch == '/')
+            .unwrap_or(separator)
+    } else {
+        separator
+    };
+    if !text.ends_with(separator) {
+        text.push(separator);
+    }
+    text
+}
+
 /// 新建工作树对话框里输入的名字指的是什么。
 pub(crate) enum NameTarget {
     /// 还没有这个分支：从当前分支新建。
@@ -109,6 +146,12 @@ impl App {
     /// 不变。打开的目录里有多个仓库时项目就是这个目录。没有打开目录时为 `None`。
     pub(crate) fn project_name(&self) -> Option<String> {
         let folder = self.editor.workspace.as_ref()?;
+        if let Some(alias) = self
+            .session_path()
+            .and_then(|path| self.state.recent_alias(path))
+        {
+            return Some(alias.to_owned());
+        }
         let main = (self.editor.root() == self.git.root.as_deref())
             .then(|| self.git.main_worktree())
             .flatten();
@@ -199,13 +242,22 @@ impl App {
         let Some(name) = self.editor.workspace.as_ref().map(|ws| ws.name.as_str()) else {
             return;
         };
+        let name = self
+            .session_path()
+            .and_then(|path| self.state.recent_alias(path))
+            .unwrap_or(name);
+        let name = if self.project_unsaved() {
+            winc_i18n::t!("workspace-title-unsaved", name = name)
+        } else {
+            name.to_owned()
+        };
         match self.git.main_worktree() {
             Some(main) => self.set_window_title(&format!("{name} — {}", worktree_name(main))),
-            None => self.set_window_title(name),
+            None => self.set_window_title(&name),
         }
     }
 
-    /// 给分支 `branch` 新建的工作树放在哪儿（[`winc_editor::git::worktree_dir`]）；不在仓库里时
+    /// 给分支 `branch` 新建的工作树放在哪里（[`winc_editor::git::worktree_dir`]）；不在仓库里时
     /// 为 `None`。
     pub(crate) fn new_worktree_dir(&self, branch: &str) -> Option<PathBuf> {
         let main =
@@ -215,9 +267,9 @@ impl App {
         Some(winc_editor::git::worktree_dir(main, folder, home, branch))
     }
 
-    /// 分支操作菜单、日志菜单的悬停提示里写的新工作树的位置：默认位置写相对于仓库（子模块是最外层的仓库）
-    /// 所在目录的（`winc.worktrees/feat-x`），配置了 `git.worktreeRoot` 时写完整的（主目录写成
-    /// `~`）。
+    /// 分支操作菜单、日志菜单的悬停提示里写的新工作树的位置：默认位置写相对于仓库（子模块是最外层的
+    /// 仓库）所在目录的（`winc.worktrees/feat-x`），配置了 `git.worktreeRoot`
+    /// 时写完整的（主目录写成 `~`）。
     ///
     /// 还没输入名字时最后一级写「…」。
     pub(crate) fn worktree_dir_hint(&self, branch: &str) -> String {
@@ -230,9 +282,9 @@ impl App {
         let anchor = main.map(winc_editor::git::worktree_anchor);
         match anchor.as_deref().and_then(Path::parent) {
             Some(parent) if self.config.git_worktree_root.is_none() => {
-                winc_editor::display_path(&dir, Some(parent))
+                worktree_display_path(&dir, Some(parent))
             }
-            _ => winc_editor::display_path(&dir, None),
+            _ => worktree_display_path(&dir, None),
         }
     }
 
@@ -384,7 +436,7 @@ impl App {
             Then::Nothing
             | Then::ConfirmRemove(_)
             | Then::ConfirmForcePush(_)
-            | Then::ConfirmForceDelete(_)
+            | Then::ConfirmForceDelete(..)
             | Then::RebasePlan(_)
             | Then::History(_)
             | Then::Warn(_) => return,
@@ -522,7 +574,7 @@ impl App {
                     let branch = deletable.clone().filter(|_| checked);
                     (i == removing).then(|| UserEvent::GitRemoveWorktree(path.clone(), branch))
                 });
-            // 窗口上已经挂着别的提示框：不再弹出，改为在状态栏说明。
+            // 窗口上已有别的提示框：不再弹出，改为在状态栏说明。
             if !shown {
                 self.flash(t!("git-worktree-close-dialog-first"));
             }

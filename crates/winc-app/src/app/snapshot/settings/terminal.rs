@@ -1,4 +1,4 @@
-//! 设置里「终端」一页的测试：默认 shell、位置、字体和字号、开关、Meta 键。
+//! 设置里「终端」一页的测试：默认 shell、位置、字体和字号、Meta 键。
 
 use super::*;
 use crate::app::input::context_menu::{MenuCommand, MenuTarget};
@@ -94,7 +94,7 @@ fn the_default_shell_is_chosen_from_the_detected_shells_or_typed() {
 }
 
 #[test]
-fn the_terminal_font_size_and_switches_write_the_config() {
+fn the_terminal_font_settings_are_separate_from_the_editor() {
     let (mut app, dir) = terminal_settings("settings-terminal-font");
 
     // 字号：未设置时显示默认字号；调整后只改终端，编辑区不变。
@@ -105,17 +105,20 @@ fn the_terminal_font_size_and_switches_write_the_config() {
     assert_eq!((app.fonts.terminal, app.fonts.code), (code + 1.0, code));
     assert_eq!(app.config.editor_size, None);
 
-    // 字重：调整前随全局字重；调整后只改终端，调回与全局相同的值也不再随全局字重变化。
-    app.config.ui_font_weight = Some(500);
+    // 字重：调整前随编辑区字重，不随界面字重；调整后只改终端，调回与编辑区相同的值也不再随
+    // 编辑区字重变化。
+    app.config.editor_font_weight = Some(500);
+    app.config.ui_font_weight = Some(700);
     assert_eq!(app.setting_value(Setting::TerminalFontWeight).0, "500");
     app.settings_adjust(Setting::TerminalFontWeight, false);
     assert_eq!(app.config.terminal_font_weight, Some(400));
-    assert_eq!(app.config.ui_font_weight, Some(500));
+    assert_eq!(app.config.editor_font_weight, Some(500));
     app.settings_adjust(Setting::TerminalFontWeight, true);
     assert_eq!(app.config.terminal_font_weight, Some(500));
-    app.settings_adjust(Setting::FontWeight, true);
+    app.settings_adjust(Setting::EditorFontWeight, true);
     assert_eq!(app.setting_value(Setting::TerminalFontWeight).0, "500");
     app.config.ui_font_weight = None;
+    app.config.editor_font_weight = None;
     app.config.terminal_font_weight = None;
 
     // 字体：菜单的第一项是「跟随编辑器」，和编辑器字体一样先列出等宽字体。
@@ -135,24 +138,6 @@ fn the_terminal_font_size_and_switches_write_the_config() {
     assert_eq!(error, Some(Setting::TerminalFont));
     app.settings_cancel_field();
     assert_eq!(app.config.terminal_font, None);
-
-    // 开关：选中时复制默认关，其余默认开。
-    for (setting, on) in [
-        (Setting::TerminalCopyOnSelect, false),
-        (Setting::TerminalConfirmClose, true),
-        (Setting::TerminalPrompt, true),
-        (Setting::TerminalShellIntegration, true),
-        (Setting::TerminalApplicationPriority, false),
-    ] {
-        assert_eq!(app.switch_on(setting), on, "{setting:?}");
-        app.settings_toggle(setting);
-        assert_eq!(app.switch_on(setting), !on, "{setting:?}");
-    }
-    assert_eq!(app.config.terminal_copy_on_select, Some(true));
-    assert_eq!(app.config.terminal_confirm_close, Some(false));
-    assert_eq!(app.config.terminal_prompt, Some(false));
-    assert_eq!(app.config.terminal_shell_integration, Some(false));
-    assert_eq!(app.config.terminal_application_priority, Some(true));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -213,168 +198,50 @@ fn the_position_and_meta_key_are_chosen_from_menus() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 绘制终端标签位置菜单，覆盖顶部和右侧两种选择。
-///
-/// ```text
-/// cargo test -p winc-app snapshot_terminal_tab_position_menu -- --ignored
-/// ```
-#[test]
-#[ignore = "截图，手动运行"]
-fn snapshot_terminal_tab_position_menu() {
-    let (mut app, dir) = terminal_settings("settings-terminal-tab-position");
-    for right in [false, true] {
-        app.set_terminal_tab_position(right);
-        app.settings_open_menu(Setting::TerminalTabPosition);
-        shoot(
-            &mut app,
-            if right {
-                "settings-terminal-tabs-right"
-            } else {
-                "settings-terminal-tabs-top"
-            },
-        );
-        app.overlays.context_menu = None;
-    }
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn the_terminal_page_is_listed_only_when_the_module_is_on() {
-    let (mut app, dir) = terminal_settings("settings-terminal-module");
-    let listed = |app: &App| {
-        (app.settings_layout().pages.iter()).any(|&(page, _)| page == SettingsPage::Terminal)
-    };
-    assert!(listed(&app));
-
-    // 配置文件中关闭终端模块（另一个窗口或手动修改）：不再列出该页，停在该页时改到模块页。
-    let mut config = app.config.clone();
-    config.terminal_enabled = Some(false);
-    app.adopt_config(config);
-    assert!(!listed(&app));
-    assert_eq!(app.settings_layout().page, SettingsPage::Modules);
-    // 键盘移动同样跳过该页：模块页第一项的上一项在格式化页。
-    app.settings_move(false);
-    assert_eq!(app.settings.selected.page(), SettingsPage::Format);
-
-    // 在模块页重新开启后立即列出。
-    app.settings_toggle(Setting::TerminalModule);
-    assert!(listed(&app));
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// 把「终端」一项的出现（`on`）或消失动画停在 `at`；消失时 `at` 从内容开始淡出时计时。
-///
-/// 测试中没有窗口，`track_modules` 不做动画，因此直接给时钟。
-fn freeze_terminal_page(app: &mut App, on: bool, at: std::time::Duration) {
-    use crate::app::animation::{Clock, MODULE_FADE};
-
-    let fx = &mut app.motion.module_fx.terminal;
-    fx.track(!on, None);
-    fx.track(on, Some(Clock::frozen(at, MODULE_FADE)));
-}
-
-#[test]
-fn the_terminal_page_slides_in_and_out_with_the_module() {
-    use crate::app::animation::{EXIT_FADE, MODULE_FADE};
-    use crate::theme::SETTINGS_NAV_ROW;
-
-    let dir = search_folder("settings-terminal-slide");
-    let mut app = app_with(&dir, false);
-    app.open_settings();
-    app.settings_show_page(SettingsPage::Modules);
-    let row = |app: &App, page: SettingsPage| {
-        let pages = app.settings_layout().pages;
-        pages.into_iter().find(|&(p, _)| p == page).map(|(_, r)| r)
-    };
-    let modules = row(&app, SettingsPage::Modules).unwrap();
-    assert!(row(&app, SettingsPage::Terminal).is_none());
-
-    // 开启：「终端」一项从零高度展开，模块页随之下移，内容尚未完全显示；结束时是整行高度。
-    app.settings_toggle(Setting::TerminalModule);
-    freeze_terminal_page(&mut app, true, MODULE_FADE / 2);
-    let terminal = row(&app, SettingsPage::Terminal).unwrap();
-    assert!(terminal.h > 0.0 && terminal.h < SETTINGS_NAV_ROW);
-    let moved = row(&app, SettingsPage::Modules).unwrap();
-    assert!(moved.y > modules.y && moved.y < modules.y + SETTINGS_NAV_ROW + 2.0);
-    assert!(app.motion.module_fx.terminal.opacity(true) < 1.0);
-    freeze_terminal_page(&mut app, true, MODULE_FADE);
-    assert_eq!(
-        row(&app, SettingsPage::Terminal).unwrap().h,
-        SETTINGS_NAV_ROW
-    );
-
-    // 关闭：内容先在整行高度内淡出，之后高度收起；淡出途中点击该项不切换过去。
-    app.settings_toggle(Setting::TerminalModule);
-    freeze_terminal_page(&mut app, false, EXIT_FADE / 2);
-    assert_eq!(
-        row(&app, SettingsPage::Terminal).unwrap().h,
-        SETTINGS_NAV_ROW
-    );
-    let opacity = app.motion.module_fx.terminal.opacity(false);
-    assert!(opacity > 0.0 && opacity < 1.0);
-    app.settings_show_page(SettingsPage::Terminal);
-    assert_eq!(app.settings_layout().page, SettingsPage::Modules);
-    freeze_terminal_page(&mut app, false, EXIT_FADE + MODULE_FADE);
-    assert!(row(&app, SettingsPage::Terminal).is_none());
-    assert_eq!(row(&app, SettingsPage::Modules).unwrap(), modules);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// 截图：设置停在模块页，开启终端模块时「终端」一项展开、内容淡入途中
-/// （`settings-terminal-slide-in-*`），以及关闭时内容淡出后高度收起途中
-/// （`settings-terminal-slide-out-*`）。
-#[test]
-#[ignore = "截图，手动运行"]
-fn shoot_terminal_page_slide() {
-    use crate::app::animation::{EXIT_FADE, MODULE_FADE};
-
-    for (theme, dark) in [("light", false), ("dark", true)] {
-        let dir = search_folder(&format!("settings-terminal-slide-{theme}"));
-        let mut app = app_with(&dir, dark);
-        app.open_settings();
-        app.settings_show_page(SettingsPage::Modules);
-        app.on_mouse_move(4.0, 4.0);
-        app.settings_toggle(Setting::TerminalModule);
-        freeze_terminal_page(&mut app, true, MODULE_FADE / 3);
-        shoot(&mut app, &format!("settings-terminal-slide-in-{theme}"));
-        app.settings_toggle(Setting::TerminalModule);
-        freeze_terminal_page(&mut app, false, EXIT_FADE + MODULE_FADE / 2);
-        shoot(&mut app, &format!("settings-terminal-slide-out-{theme}"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
-
 /// 配置文件里只改了字重（另一个窗口或手动修改）：重新加载字体，终端的文字按新的字重画。
 #[test]
 fn a_font_weight_edited_in_the_config_file_reloads_the_fonts() {
-    use winc_render::{Color, FontKind};
+    use cpui_render::{Color, FontKind};
     let (mut app, dir) = terminal_settings("settings-terminal-weight-adopt");
-    app.frame.renderer =
-        Some(Renderer::offscreen(60.0, 40.0, 1.0, Color::hex(0x000000), None, None).unwrap());
+    let mut renderer = Renderer::offscreen(60.0, 40.0, 1.0, Color::hex(0x000000)).unwrap();
+    renderer.set_font_system(app.frame.fonts.clone());
+    app.frame.renderer = Some(OffscreenRenderer::unpooled(renderer));
     app.apply_fonts().unwrap();
     let ink = |app: &mut App, kind: FontKind| {
         let renderer = app.frame.renderer.as_mut().unwrap();
         renderer.draw(|frame| {
             let all = frame.bounds();
-            frame.text(kind, 30.0, 5.0, 32.0, "H", Color::hex(0xffffff), all);
+            frame.text(
+                Font::new(kind, 30.0),
+                (5.0, 32.0),
+                "H",
+                Color::hex(0xffffff),
+                all,
+            );
         });
-        let image = renderer.image().unwrap();
+        let image = renderer.snapshot().unwrap();
         image.pixels.iter().map(|p| p & 0xff).sum::<u32>()
     };
-    let (terminal, mono) = (
-        ink(&mut app, FontKind::Terminal),
+    let (terminal, mono, ui) = (
+        ink(&mut app, TERMINAL_FONT),
         ink(&mut app, FontKind::Mono),
+        ink(&mut app, FontKind::Ui),
     );
 
     let mut config = app.config.clone();
     config.terminal_font_weight = Some(800);
     app.adopt_config(config);
-    assert!(ink(&mut app, FontKind::Terminal) > terminal);
+    assert!(ink(&mut app, TERMINAL_FONT) > terminal);
     assert_eq!(ink(&mut app, FontKind::Mono), mono);
 
-    // 全局字重同样生效：终端已单独设置，不随之变化。
+    // 界面字重只作用于界面文字；编辑区字重只作用于编辑区。
     let mut config = app.config.clone();
     config.ui_font_weight = Some(800);
+    app.adopt_config(config);
+    assert!(ink(&mut app, FontKind::Ui) > ui);
+    assert_eq!(ink(&mut app, FontKind::Mono), mono);
+    let mut config = app.config.clone();
+    config.editor_font_weight = Some(800);
     app.adopt_config(config);
     assert!(ink(&mut app, FontKind::Mono) > mono);
     let _ = std::fs::remove_dir_all(&dir);

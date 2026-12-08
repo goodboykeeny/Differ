@@ -172,6 +172,81 @@ fn move_lines_swaps_with_the_neighbour_and_keeps_line_endings() {
     assert_eq!(tx.after, Selection::new(3, 4));
 }
 
+/// 拖放选中的文字：移到前面、移到后面、复制，撤销一次即恢复；放在选区之内不改动。
+#[test]
+fn drop_text_moves_or_copies_the_selection() {
+    let original = "one two three";
+    // 选中「two」（4..7）。
+    let sel = Selection::new(4, 7);
+
+    // 移到开头：先删后插，插入点不受影响。
+    let mut text = Rope::from_str(original);
+    let tx = drop_text(&text, sel, 0, false).unwrap();
+    tx.apply(&mut text);
+    assert_eq!(text.to_string(), "twoone  three");
+    assert_eq!(tx.after, Selection::new(0, 3));
+    // 撤销按相反顺序逐条撤回。
+    for change in tx.changes.iter().rev() {
+        change.revert(&mut text);
+    }
+    assert_eq!(text.to_string(), original);
+
+    // 移到末尾：插入点在删除处之后，前移三个字符。
+    let mut text = Rope::from_str(original);
+    let tx = drop_text(&text, sel, 13, false).unwrap();
+    tx.apply(&mut text);
+    assert_eq!(text.to_string(), "one  threetwo");
+    assert_eq!(tx.after, Selection::new(10, 13));
+
+    // 复制：原处保留，可以放在选区的端点上。
+    let mut text = Rope::from_str(original);
+    let tx = drop_text(&text, sel, 7, true).unwrap();
+    tx.apply(&mut text);
+    assert_eq!(text.to_string(), "one twotwo three");
+    assert_eq!(tx.after, Selection::new(7, 10));
+
+    // 放在选区之内、移动到选区端点、空选区，都不改动。
+    let text = Rope::from_str(original);
+    assert!(drop_text(&text, sel, 5, false).is_none());
+    assert!(drop_text(&text, sel, 5, true).is_none());
+    assert!(drop_text(&text, sel, 7, false).is_none());
+    assert!(drop_text(&text, Selection::point(4), 0, false).is_none());
+}
+
+#[test]
+fn open_line_starts_a_line_below_or_above_without_splitting() {
+    // （原文，选区，是否在下方，结果，光标）
+    let cases = [
+        // 光标不在行尾：照样开在下方，行尾的冒号多缩进一级。
+        (
+            "    if x:",
+            Selection::point(6),
+            true,
+            "    if x:\n        ",
+            18,
+        ),
+        ("    a\nb", Selection::new(1, 7), true, "    a\nb\n", 8),
+        (
+            "a\n    bc",
+            Selection::point(8),
+            false,
+            "a\n    \n    bc",
+            6,
+        ),
+        ("ab", Selection::new(0, 2), false, "\nab", 0),
+    ];
+    for (text, selection, below, out, caret) in cases {
+        let (after, sel, _) = run(text, selection, |t, s| {
+            Some(open_line(t, s, below, &OPTIONS))
+        });
+        assert_eq!(
+            (after.as_str(), sel),
+            (out, Selection::point(caret)),
+            "{text:?}"
+        );
+    }
+}
+
 #[test]
 fn copy_lines_up_and_down() {
     let opts = OPTIONS;
@@ -200,6 +275,26 @@ fn smart_backspace_in_indent() {
         backspace(t, s, false, &OPTIONS)
     });
     assert_eq!(out, "    x");
+}
+
+#[test]
+fn word_deletion_stops_at_cjk_latin_and_punctuation_boundaries() {
+    // 向后删除一个词删到词尾，保留其后的空白；向前删除一个词删到词首。
+    let text = "说明：使用VSCode编辑  文本";
+    let (out, _, _) = run(text, Selection::point(5), |t, s| delete_forward(t, s, true));
+    assert_eq!(out, "说明：使用编辑  文本");
+    let (out, _, _) = run(text, Selection::point(13), |t, s| {
+        delete_forward(t, s, true)
+    });
+    assert_eq!(out, "说明：使用VSCode编辑");
+    let (out, _, _) = run(text, Selection::point(13), |t, s| {
+        backspace(t, s, true, &OPTIONS)
+    });
+    assert_eq!(out, "说明：使用VSCode  文本");
+    let (out, _, _) = run(text, Selection::point(3), |t, s| {
+        backspace(t, s, true, &OPTIONS)
+    });
+    assert_eq!(out, "说明使用VSCode编辑  文本");
 }
 
 #[test]
@@ -312,6 +407,16 @@ fn delete_lines_and_to_line_start() {
     assert_eq!((out.as_str(), sel), ("abcd", Selection::point(2)));
     let (out, _, _) = run("ab\ncd", Selection::new(1, 4), delete_to_line_start);
     assert_eq!(out, "ad");
+
+    // `⌃K`：删到行尾；已在行尾时删除换行符，与下一行相接；最后一行行尾无事可做；有选区时
+    // 删除选区。
+    let (out, sel, _) = run("ab  cd\nef", Selection::point(2), delete_to_line_end);
+    assert_eq!((out.as_str(), sel), ("ab\nef", Selection::point(2)));
+    let (out, sel, _) = run("ab\ncd", Selection::point(2), delete_to_line_end);
+    assert_eq!((out.as_str(), sel), ("abcd", Selection::point(2)));
+    assert!(delete_to_line_end(&Rope::from_str("ab\ncd"), Selection::point(5)).is_none());
+    let (out, _, _) = run("ab\ncd", Selection::new(1, 4), delete_to_line_end);
+    assert_eq!(out, "ad");
 }
 
 #[test]
@@ -356,7 +461,7 @@ fn pasted_blocks_move_to_the_caret_indent() {
     // Tab 缩进：按字符比较，不换算成空格。
     assert_eq!(paste_at("\t", 1, "\t\ta\n\t\t\tb"), "\ta\n\t\tb");
 
-    // 缩进本来就相同：不重复增加第一行的缩进。
+    // 缩进已经相同：不重复增加第一行的缩进。
     assert_eq!(paste_at("    ", 4, "    a\n    b"), "    a\n    b");
     // 不调整：第一行不带缩进（从行中间开始复制）、光标之前有非空白字符、只有一行。
     assert_eq!(
@@ -607,6 +712,50 @@ fn a_group_is_one_undo_unit_whatever_the_kinds_and_intervals() {
     assert_eq!(history.undo_bytes, history.undo[0].bytes);
 }
 
+/// 整体替换在分组中也是独立的撤销单元，占用计入撤销栈；撤销、重做都报告它的版本号，有了新的
+/// 修改、不能再重做或超过撤销栈的上限之后不再保留。
+#[test]
+fn a_replacement_stays_its_own_undo_unit() {
+    let mut rope = Rope::from_str("abc");
+    let mut history = History::default();
+    history.begin_group();
+    replaced(&mut history, &mut rope, 3, 0, "d", EditKind::Other);
+    let bytes = history.undo_bytes;
+    history.push(Transaction::replaced(
+        Selection::new(0, 4),
+        Selection::point(0),
+        100,
+    ));
+    assert_eq!(history.undo_bytes, bytes + 100);
+    let version = history.version();
+    replaced(&mut history, &mut rope, 0, 0, "x", EditKind::Other);
+    history.end_group();
+    assert_eq!(history.undo.len(), 3);
+
+    assert_eq!(history.undo(&mut rope).unwrap().replaced, None);
+    let restored = history.undo(&mut rope).unwrap();
+    assert_eq!(
+        (restored.replaced, restored.selection),
+        (Some(version), Selection::new(0, 4))
+    );
+    assert_eq!(history.redo(&mut rope).unwrap().replaced, Some(version));
+    assert!(history.holds(version));
+    history.undo(&mut rope).unwrap();
+    replaced(&mut history, &mut rope, 0, 0, "y", EditKind::Other);
+    assert!(!history.holds(version));
+
+    // 计入撤销栈的上限：超过时与其他事务一样从最早的丢弃。
+    history.push(Transaction::replaced(
+        Selection::point(0),
+        Selection::point(0),
+        100,
+    ));
+    let version = history.version();
+    replaced(&mut history, &mut rope, 0, 0, "z", EditKind::Other);
+    history.trim(50);
+    assert!(!history.holds(version));
+}
+
 #[test]
 fn a_group_does_not_merge_with_typing_around_it() {
     let mut rope = Rope::new();
@@ -762,4 +911,136 @@ fn the_selection_before_the_next_redo_is_available() {
     assert_eq!(history.redo_origin(), Some(Selection::new(1, 2)));
     history.redo(&mut rope).unwrap();
     assert_eq!(history.redo_origin(), None);
+}
+
+/// 在 `rope` 的 `at` 处键入 `text`，记入 `history`。
+fn type_at(rope: &mut Rope, history: &mut History, at: usize, text: &str) {
+    let t = replace_selection(&*rope, Selection::point(at), text, EditKind::Typing);
+    t.apply(rope);
+    history.push(t);
+}
+
+#[test]
+fn provisional_edits_leave_no_undo_or_redo_entries() {
+    let mut rope = Rope::new();
+    let mut history = History::default();
+    type_at(&mut rope, &mut history, 0, "ab");
+    type_at(&mut rope, &mut history, 2, "c");
+    history.undo(&mut rope).unwrap();
+    assert_eq!(rope.to_string(), "");
+    history.redo(&mut rope).unwrap();
+    type_at(&mut rope, &mut history, 3, "d");
+    history.undo(&mut rope).unwrap();
+    // 撤销栈中是 `abc`，重做栈中是 `d`；临时键入紧接在 `abc` 之后，也不并入该撤销单元。
+    let (version, dirty) = (history.version(), history.is_dirty());
+    history.begin_provisional();
+    assert!(history.in_provisional());
+    type_at(&mut rope, &mut history, 3, "x");
+    type_at(&mut rope, &mut history, 4, "y");
+    assert_eq!(rope.to_string(), "abcxy");
+    // 撤销不越过开始时的位置。
+    history.undo(&mut rope).unwrap();
+    assert!(history.undo(&mut rope).is_none());
+    assert_eq!(rope.to_string(), "abc");
+    history.redo(&mut rope).unwrap();
+    assert_eq!(history.end_provisional(&mut rope), Some(3));
+    assert!(!history.in_provisional());
+    assert_eq!(rope.to_string(), "abc");
+    assert_eq!((history.version(), history.is_dirty()), (version, dirty));
+    // 开始前的重做记录仍可重做，撤销栈仍是开始前的一个单元。
+    history.redo(&mut rope).unwrap();
+    assert_eq!(rope.to_string(), "abcd");
+    history.undo(&mut rope).unwrap();
+    history.undo(&mut rope).unwrap();
+    assert_eq!(rope.to_string(), "");
+    assert!(history.undo(&mut rope).is_none());
+}
+
+#[test]
+fn provisional_edits_do_not_amend_earlier_units_and_end_after_clear() {
+    let mut rope = Rope::new();
+    let mut history = History::default();
+    type_at(&mut rope, &mut history, 0, "a");
+    history.begin_provisional();
+    let t = replace_selection(&rope, Selection::point(1), "b", EditKind::Other);
+    t.apply(&mut rope);
+    history.amend(t);
+    assert_eq!(history.end_provisional(&mut rope), Some(1));
+    assert_eq!(rope.to_string(), "a");
+    assert_eq!(history.end_provisional(&mut rope), None);
+    // 没有修改时结束不改变文本。
+    history.begin_provisional();
+    assert_eq!(history.end_provisional(&mut rope), None);
+    // 重新读取文件清空记录后，临时编辑随之结束。
+    history.begin_provisional();
+    history.clear();
+    assert!(!history.in_provisional());
+}
+
+/// 在 `rope` 上把 `ranges` 各处替换为 `text`，作为一个事务记入 `history`。
+fn replace_all(rope: &mut Rope, history: &mut History, ranges: &[(usize, usize)], text: &str) {
+    let mut changes = Vec::new();
+    let mut grown = 0isize;
+    for &(a, b) in ranges {
+        let start = a.saturating_add_signed(grown);
+        let removed: String = rope.slice(a..b).to_string();
+        changes.push(Change {
+            start,
+            removed,
+            inserted: text.to_owned(),
+        });
+        grown += text.chars().count() as isize - (b - a) as isize;
+    }
+    let t = Transaction::new(
+        changes,
+        Selection::point(0),
+        Selection::point(0),
+        EditKind::Other,
+    );
+    t.apply(rope);
+    history.push(t);
+}
+
+#[test]
+fn rebase_maps_edits_outside_the_provisional_regions() {
+    let mut rope = Rope::from_str("foo(foo); bar\n");
+    let mut history = History::default();
+    history.begin_provisional();
+    replace_all(&mut rope, &mut history, &[(0, 3), (4, 7)], "quux");
+    assert_eq!(rope.to_string(), "quux(quux); bar\n");
+    // 在 `bar` 之后插入：撤回临时编辑之后位置前移两个字符。
+    let outside = replace_selection(&rope, Selection::point(15), "!", EditKind::Other);
+    let rebased = history.rebase_provisional(&outside).unwrap();
+    assert_eq!(rebased.changes[0].start, 13);
+    assert_eq!(rebased.after, Selection::point(14));
+    // 紧挨着或落在改动过的区间中的修改无法换算。
+    for at in [4, 7, 9] {
+        let touching = replace_selection(&rope, Selection::point(at), "!", EditKind::Other);
+        assert!(history.rebase_provisional(&touching).is_none(), "{at}");
+    }
+    history.end_provisional(&mut rope);
+    rebased.apply(&mut rope);
+    assert_eq!(rope.to_string(), "foo(foo); bar!\n");
+}
+
+#[test]
+fn kept_provisional_edits_become_ordinary_undo_units() {
+    let mut rope = Rope::from_str("foo\n");
+    let mut history = History::default();
+    history.begin_provisional();
+    replace_all(&mut rope, &mut history, &[(0, 3)], "bar");
+    let mut copy = rope.clone();
+    history.revert_provisional_in(&mut copy);
+    assert_eq!(copy.to_string(), "foo\n");
+    assert!(!history.was_dirty());
+    assert!(history.is_dirty());
+    history.set_provisional_editing(true);
+    assert!(!history.provisional_foreign());
+    history.set_provisional_editing(false);
+    assert!(history.provisional_foreign());
+    history.keep_provisional();
+    assert!(!history.in_provisional());
+    assert_eq!(rope.to_string(), "bar\n");
+    history.undo(&mut rope).unwrap();
+    assert_eq!(rope.to_string(), "foo\n");
 }

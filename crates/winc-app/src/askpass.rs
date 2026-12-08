@@ -1,15 +1,10 @@
 //! `git`、`ssh` 的输入请求通道：winc 自身作为 askpass 程序（`GIT_ASKPASS`、`SSH_ASKPASS`）运行。
 //!
-//! askpass 程序以提示文字为参数启动，把答复写到标准输出。窗口进程在一次 Git 操作期间监听一个本地
-//! 端点（[`Listener`]），askpass 程序（[`helper`]）连接环境变量指定的端点，转发提示并等待答复。
-//! winc 不写入脚本。用户配置的凭据助手优先；用户在对话框中勾选「记住密码」时，winc 作为排在最后
-//! 的凭据助手（`git-credential` 协议）把验证通过的 HTTP(S) 凭据写入系统的凭据存储
-//! （[`crate::credentials`]）。
-//!
-//! 请求依次为一个字节（0 为普通询问，1 为 `SSH_ASKPASS_PROMPT` 是 `confirm` 的询问，2 为凭据助手
-//! 的请求）、`u32` 小端长度和文字。答复以一个字节开头（1 表示有内容，0 表示取消或没有结果），
-//! 有内容时再跟 `u32` 小端长度和文字。Unix 套接字位于仅
-//! 当前用户可访问的目录，命名管道使用默认安全描述符并拒绝来自其他主机的连接。
+//! askpass 程序（[`helper`]）以提示文字为参数启动，连接窗口进程监听的本地端点（[`Listener`]），转发
+//! 提示和答复。勾选「记住密码」时，winc 还作为排在最后的凭据助手（`git-credential` 协议）把 HTTP(S)
+//! 凭据写入系统的凭据存储（[`crate::credentials`]）。请求：一个字节类型（0 普通询问，1 `confirm`
+//! 询问，2 凭据助手请求）、`u32` 小端长度和文字；答复：一个字节（1 有内容，0 取消或无结果），有内容
+//! 时再跟 `u32` 小端长度和文字。套接字限当前用户访问，命名管道拒绝其他主机的连接。
 
 #![allow(
     clippy::disallowed_methods,
@@ -357,19 +352,35 @@ fn read_answer(stream: &mut impl Read) -> io::Result<Option<String>> {
     read_text(stream, ANSWER_LIMIT).map(Some)
 }
 
+/// 一次操作中记住凭据所需的状态。
+#[derive(Default)]
+struct Kept {
+    /// 用户选择记住密码的 HTTP(S) 地址。
+    origins: Mutex<Vec<String>>,
+    /// 用户选择记住的私钥口令（密钥路径，口令），操作成功后保存。
+    entered: Mutex<Vec<(String, String)>>,
+    /// 用已保存的口令答复过的密钥路径。
+    supplied: Mutex<Vec<String>>,
+}
+
+fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// 处理一个连接：读取请求并交给 `ask`，收到答复或 [`Question::reply`] 被丢弃后写回结果。
 ///
-/// `kept` 不为 `None` 时处理凭据助手的请求，并为 HTTP(S) 的登录请求提供记住密码的选项。
+/// `kept` 不为 `None` 时处理凭据助手的请求，用已保存的口令答复私钥口令请求，并为 HTTP(S) 的登录
+/// 请求和私钥口令请求提供记住的选项。
 fn serve(
     stream: &mut (impl Read + Write),
     ask: &impl Fn(Question),
-    kept: Option<&Mutex<Vec<String>>>,
+    kept: Option<&Kept>,
 ) -> io::Result<()> {
     let mut kind = [0];
     stream.read_exact(&mut kind)?;
     if kind[0] == CREDENTIAL {
         let request = read_text(stream, ANSWER_LIMIT)?;
-        match kept.and_then(|kept| credential(&request, kept)) {
+        match kept.and_then(|kept| credential(&request, &kept.origins)) {
             Some(answer) => {
                 stream.write_all(&[1])?;
                 write_text(stream, &answer)?;
@@ -379,8 +390,21 @@ fn serve(
         return stream.flush();
     }
     let prompt = Prompt::parse(&read_text(stream, MESSAGE_LIMIT)?, kind[0] != 0);
+    let key = match &prompt {
+        Prompt::Passphrase { key } if kept.is_some() => Some(key.clone()),
+        _ => None,
+    };
+    if let (Some(kept), Some(key)) = (kept, &key)
+        && let Some(saved) = credentials::find_passphrase(key)
+    {
+        locked(&kept.supplied).push(key.clone());
+        stream.write_all(&[1])?;
+        write_text(stream, &saved)?;
+        return stream.flush();
+    }
     let origin = kept.and(prompt.origin());
-    let remember = origin.as_ref().map(|_| Arc::new(AtomicBool::new(false)));
+    let offered = origin.is_some() || key.is_some();
+    let remember = offered.then(|| Arc::new(AtomicBool::new(false)));
     let (reply, answered) = channel();
     ask(Question {
         prompt,
@@ -389,12 +413,15 @@ fn serve(
     });
     match answered.recv() {
         Ok(answer) => {
-            if let (Some(kept), Some(origin)) = (kept, origin)
-                && remember.is_some_and(|flag| flag.load(Ordering::Relaxed))
-            {
-                kept.lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .push(origin);
+            let chosen = remember.is_some_and(|flag| flag.load(Ordering::Relaxed));
+            if let (Some(kept), true) = (kept, chosen) {
+                locked(&kept.origins).extend(origin);
+                if let Some(key) = key {
+                    // 输错后再次询问时以最后一次为准。
+                    let mut entered = locked(&kept.entered);
+                    entered.retain(|(other, _)| *other != key);
+                    entered.push((key, answer.clone()));
+                }
             }
             stream.write_all(&[1])?;
             write_text(stream, &answer)?;
@@ -408,8 +435,8 @@ fn serve(
 pub struct Listener {
     endpoint: OsString,
     stop: Arc<AtomicBool>,
-    /// 是否作为凭据助手保存和提供凭据。
-    remember: bool,
+    /// 记住凭据所需的状态；不保存和提供凭据时为 `None`。
+    kept: Option<Arc<Kept>>,
 }
 
 impl Listener {
@@ -419,13 +446,36 @@ impl Listener {
     /// 需要输入时由 `git` 报错。
     pub fn bind(remember: bool, ask: impl Fn(Question) + Send + 'static) -> Option<Listener> {
         let stop = Arc::new(AtomicBool::new(false));
-        let kept = remember.then(Mutex::default);
-        let endpoint = imp::listen(stop.clone(), ask, kept)?;
+        let kept: Option<Arc<Kept>> = remember.then(Arc::default);
+        let endpoint = imp::listen(stop.clone(), ask, kept.clone())?;
         Some(Listener {
             endpoint,
             stop,
-            remember,
+            kept,
         })
+    }
+
+    /// 操作结束时保存或作废私钥口令；`error` 是失败操作的错误信息，成功时为 `None`。
+    ///
+    /// 成功时保存用户选择记住的口令；因公钥认证被拒而失败时删除这次用过的已保存口令，下次重新
+    /// 询问。访问系统的凭据存储，应在后台线程调用。
+    pub fn finish(&self, error: Option<&str>) {
+        let Some(kept) = &self.kept else {
+            return;
+        };
+        match error {
+            None => {
+                for (key, passphrase) in locked(&kept.entered).drain(..) {
+                    credentials::save_passphrase(&key, &passphrase);
+                }
+            }
+            Some(error) if error.contains("Permission denied (") && error.contains("publickey") => {
+                for key in locked(&kept.supplied).drain(..) {
+                    credentials::forget_passphrase(&key);
+                }
+            }
+            Some(_) => {}
+        }
     }
 
     /// 返回传给 `git` 的 askpass 配置；无法取得当前程序的路径时返回 `None`。
@@ -433,7 +483,7 @@ impl Listener {
         Some(Askpass {
             program: std::env::current_exe().ok()?,
             endpoint: self.endpoint.clone(),
-            credential_helper: self.remember,
+            credential_helper: self.kept.is_some(),
         })
     }
 }
@@ -459,7 +509,7 @@ mod imp {
     pub(super) fn listen(
         stop: Arc<AtomicBool>,
         ask: impl Fn(Question) + Send + 'static,
-        kept: Option<Mutex<Vec<String>>>,
+        kept: Option<Arc<Kept>>,
     ) -> Option<OsString> {
         let name = format!(
             "askpass-{}-{}",
@@ -478,7 +528,7 @@ mod imp {
                         break;
                     }
                     if let Ok(mut stream) = stream {
-                        let _ = serve(&mut stream, &ask, kept.as_ref());
+                        let _ = serve(&mut stream, &ask, kept.as_deref());
                     }
                 }
             })
@@ -508,7 +558,7 @@ mod imp {
     pub(super) fn listen(
         stop: Arc<AtomicBool>,
         ask: impl Fn(Question) + Send + 'static,
-        kept: Option<Mutex<Vec<String>>>,
+        kept: Option<Arc<Kept>>,
     ) -> Option<OsString> {
         let user = std::env::var("USERNAME").unwrap_or_default();
         let endpoint = OsString::from(format!(
@@ -531,7 +581,7 @@ mod imp {
                     };
                     let mut stream = std::mem::replace(&mut next, waiting);
                     if connected {
-                        let _ = serve(&mut stream, &ask, kept.as_ref());
+                        let _ = serve(&mut stream, &ask, kept.as_deref());
                     }
                 }
             })
@@ -556,7 +606,7 @@ mod imp {
     pub(super) fn listen(
         _stop: Arc<AtomicBool>,
         _ask: impl Fn(Question) + Send + 'static,
-        _kept: Option<Mutex<Vec<String>>>,
+        _kept: Option<Arc<Kept>>,
     ) -> Option<OsString> {
         None
     }

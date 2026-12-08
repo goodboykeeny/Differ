@@ -66,6 +66,9 @@ preview-markdown-link-file-not-found = The linked file wasn’t found
 preview-markdown-link-open-failed = Couldn’t open the link: { $error }
 preview-markdown-cache-folder-invalid = Invalid cache folder
 preview-markdown-download-failed = Download failed
+preview-markdown-drop-restructures = Can’t move here: this would change the document structure
+preview-markdown-insert-above = Insert Block Above
+preview-markdown-insert-below = Insert Block Below
 
 ## Markdown table toolbar
 
@@ -89,6 +92,7 @@ preview-table-sheet = Sheet { $number }
 preview-browser-open = Open in Browser
 preview-browser-unsaved = Opened in the browser. It shows the last saved version; you have unsaved changes.
 preview-browser-failed = Couldn’t open the browser: { $error }
+preview-browser-none = No default browser is set
 
 ## Word document preview
 
@@ -119,8 +123,27 @@ preview-pdf-page = Page { $page } of { $total }
 preview-picture-zoom = Image zoom { $zoom }%
 preview-pdf-encrypted = Encrypted PDFs can’t be previewed
 preview-pdf-empty = The PDF has no pages
+preview-pdf-too-large = The file is too large
+preview-pdf-not-regular-file = Not a regular file
 preview-pdf-render-failed = The page couldn’t be rendered
 preview-pdf-render-failed-code = The page couldn’t be rendered (error { $code })
+latex-compiling = Compiling…
+latex-progress-download = Compiling · downloading { $name }
+latex-progress-pass = Compiling · pass { $pass }
+latex-progress-page = Compiling · page { $page }
+latex-failed = Compile failed
+latex-problems =
+    { $count ->
+        [one] 1 error
+       *[other] { $count } errors
+    }
+latex-problems-tip = Click to list the errors
+latex-rc-confirm = Run the project’s latexmkrc?
+latex-rc-confirm-detail = The latexmkrc in “{ $path }” is a program that latexmk executes when compiling. Without it the document still compiles, but its settings do not apply.
+latex-rc-confirm-button = Run
+latex-rc-skipped = latexmkrc Not Run
+latex-rc-skipped-tip = The project’s latexmkrc wasn’t run, so its settings don’t apply; click to choose whether to run it
+latex-rc-run = Run the Project’s latexmkrc…
 
 ## Writing commands opened with /
 

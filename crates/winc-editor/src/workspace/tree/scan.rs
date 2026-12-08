@@ -1,7 +1,7 @@
 //! 在后台重读文件树里被其他程序改过的目录。
 //!
 //! 文件监视通知目录变了以后，界面线程上只挑出要重读哪些目录（[`Workspace::scan`]），读目录
-//! 交给后台（[`DirScan::run`]），读好后再换进缓存、重新拍平（[`Workspace::apply_scan`]）：大
+//! 交给后台（[`DirScan::run`]），读好后再换入缓存、重新拍平（[`Workspace::apply_scan`]）：大
 //! 目录读一遍要十几毫秒，网络盘上可能长时间阻塞。
 
 use super::*;
@@ -12,6 +12,7 @@ pub struct DirScan {
     root: PathBuf,
     dirs: Vec<PathBuf>,
     expanded: Vec<PathBuf>,
+    listing: Listing,
 }
 
 /// 后台读好的目录内容，见 [`DirScan::run`]，交给 [`Workspace::apply_scan`]。
@@ -22,6 +23,8 @@ pub struct DirListing {
     dirs: Vec<(PathBuf, Read)>,
     /// 已展开、但已经不是目录的路径。
     gone: Vec<PathBuf>,
+    /// 读目录的方式。
+    listing: Listing,
 }
 
 /// 读取一个目录的结果。
@@ -48,7 +51,8 @@ impl DirScan {
     /// 通常在后台线程上调用。在不能等待读取的线程上调用时，读不了的目录不当作已不存在，
     /// 由 [`Workspace::apply_scan`] 记下，留待后台重读。
     pub fn run(self) -> DirListing {
-        let read = |dir: &Path| match list_dir(dir) {
+        let listing = self.listing;
+        let read = |dir: &Path| match list_dir_with(dir, listing) {
             Ok(fresh) => Read::Listed(fresh),
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => Read::Blocked,
             Err(error) if winc_backend::fs::is_absent(&error) => Read::Absent,
@@ -68,7 +72,7 @@ impl DirScan {
                 .collect()
         };
         // 远端的各个目录互不依赖，每个要等一次往返：与上面的检查同时读取。
-        // 当前线程不能等待时照常逐个读，各自立即返回 `Blocked`。
+        // 当前线程不能等待时仍然逐个读，各自立即返回 `Blocked`。
         let remote = winc_backend::is_remote(&self.root) && winc_backend::remote::may_block();
         let dirs = &self.dirs;
         let list = || match remote {
@@ -80,6 +84,7 @@ impl DirScan {
             dirs: self.dirs.into_iter().zip(read).collect(),
             gone,
             root: self.root,
+            listing,
         }
     }
 }
@@ -89,7 +94,10 @@ impl DirScan {
 const TOGETHER: usize = 8;
 
 /// 读 `dirs` 中的各个目录，最多 [`TOGETHER`] 个同时进行，结果的顺序同 `dirs`。
-fn read_together(dirs: &[PathBuf], read: &(impl Fn(&Path) -> Read + Sync)) -> Vec<Read> {
+pub(super) fn read_together<T: Send>(
+    dirs: &[PathBuf],
+    read: &(impl Fn(&Path) -> T + Sync),
+) -> Vec<T> {
     let next = std::sync::atomic::AtomicUsize::new(0);
     let take = || {
         let mut done = Vec::new();
@@ -101,7 +109,7 @@ fn read_together(dirs: &[PathBuf], read: &(impl Fn(&Path) -> Read + Sync)) -> Ve
             done.push((index, read(dir)));
         }
     };
-    let mut done: Vec<(usize, Read)> = std::thread::scope(|scope| {
+    let mut done: Vec<(usize, T)> = std::thread::scope(|scope| {
         let helpers: Vec<_> = (1..TOGETHER.min(dirs.len()))
             .map(|_| scope.spawn(take))
             .collect();
@@ -129,15 +137,21 @@ impl DirListing {
 
 impl Workspace {
     /// 返回 `paths` 在磁盘上发生变化（被其他程序新建、删除或改名）以后要重读的目录：已缓存且
-    /// 受影响的目录（路径所在的目录，以及路径本身是目录时的该目录）。
+    /// 受影响的目录（路径所在的目录，以及路径本身是目录时的该目录）；按修改时间排序时还会包含
+    /// 所在目录的父目录（子项变动会更新所在目录自身的修改时间，其排序位置记录在父目录缓存中）。
     ///
-    /// `paths` 为 `None`（整个重新扫描）时是全部已缓存的目录。
+    /// `paths` 为 `None`（整个重新扫描）时是全部已缓存和正在读取的目录。
     pub fn scan(&self, paths: Option<&[PathBuf]>) -> DirScan {
         let mut dirs: Vec<PathBuf> = match paths {
             Some(paths) => {
                 let mut dirs: HashSet<&Path> = HashSet::new();
                 for path in paths {
-                    dirs.extend(path.parent());
+                    if let Some(parent) = path.parent() {
+                        dirs.insert(parent);
+                        if self.listing.order == TreeSortOrder::Modified {
+                            dirs.extend(parent.parent());
+                        }
+                    }
                     dirs.insert(path);
                 }
                 dirs.into_iter()
@@ -145,13 +159,18 @@ impl Workspace {
                     .map(Path::to_path_buf)
                     .collect()
             }
-            None => self.children.keys().cloned().collect(),
+            // 读取中的目录一并重读：它们可能按变化之前的设置读出，随后换入的旧结果由调用方丢弃。
+            None => {
+                let all = self.children.keys().chain(&self.missing.requested);
+                all.cloned().collect::<HashSet<_>>().into_iter().collect()
+            }
         };
         dirs.sort();
         DirScan {
             root: self.root.clone(),
             dirs,
             expanded: self.expanded.iter().cloned().collect(),
+            listing: self.listing,
         }
     }
 
@@ -170,6 +189,7 @@ impl Workspace {
             root: self.root.clone(),
             dirs,
             expanded: self.expanded.iter().cloned().collect(),
+            listing: self.listing,
         })
     }
 
@@ -182,6 +202,8 @@ impl Workspace {
             return false;
         }
         let mut changed = false;
+        let stale_order = listing.listing.order != self.listing.order;
+        let need_metadata = self.listing.metadata() && !listing.listing.metadata();
         for (dir, read) in listing.dirs {
             if matches!(read, Read::Blocked) {
                 self.missing.want(dir);
@@ -191,10 +213,17 @@ impl Workspace {
             match (self.children.get(&dir), read) {
                 // 此前未能读取的目录：读到的内容（已不存在的按空目录）写入缓存。
                 (None, read @ (Read::Listed(_) | Read::Absent)) if awaited => {
-                    let fresh = match read {
+                    self.missing.opening &= dir != self.root;
+                    let mut fresh = match read {
                         Read::Listed(fresh) => fresh,
                         _ => Vec::new(),
                     };
+                    if stale_order {
+                        sort_entries(&mut fresh, self.listing.order);
+                    }
+                    if need_metadata && !fresh.is_empty() {
+                        self.missing.want(dir.clone());
+                    }
                     self.children.insert(dir.clone(), fresh.into());
                     // 展开时没能读到它：现在补上对其下连续单子目录的展开。
                     if self.missing.chains.remove(&dir) && self.expanded.contains(&dir) {
@@ -205,6 +234,8 @@ impl Workspace {
                 // 读取失败（连接中断、没有权限）：不写入缓存，下次需要显示时再读。
                 (None, Read::Failed) if awaited => {
                     self.missing.chains.remove(&dir);
+                    self.missing.unreadable |= self.missing.opening && dir == self.root;
+                    self.missing.opening &= dir != self.root;
                 }
                 // 没有缓存的目录不需要显示；读不出来的保留已有的内容。
                 (None, _) | (Some(_), Read::Failed | Read::Blocked) => {}
@@ -213,12 +244,20 @@ impl Workspace {
                     self.children.remove(&dir);
                     changed = true;
                 }
-                (Some(cached), Read::Listed(fresh)) => {
+                (Some(cached), Read::Listed(mut fresh)) => {
+                    if stale_order {
+                        sort_entries(&mut fresh, self.listing.order);
+                    }
+                    if need_metadata && !fresh.is_empty() {
+                        self.missing.want(dir.clone());
+                    }
                     let same = cached.len() == fresh.len()
-                        && cached
-                            .iter()
-                            .zip(&fresh)
-                            .all(|(a, b)| a.path == b.path && a.kind == b.kind);
+                        && cached.iter().zip(&fresh).all(|(a, b)| {
+                            a.path == b.path
+                                && a.kind == b.kind
+                                && (!self.listing.metadata()
+                                    || (a.modified, a.size) == (b.modified, b.size))
+                        });
                     if !same {
                         self.children.insert(dir, fresh.into());
                         changed = true;

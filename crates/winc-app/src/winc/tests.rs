@@ -25,9 +25,9 @@ impl Winc {
         self.windows.iter().map(|slot| slot.key).collect()
     }
 
-    /// 测试用：把当前窗口设为 `key`。
+    /// 测试用：把当前窗口设为 `key`，与窗口获得焦点时相同。
     pub(crate) fn set_active(&mut self, key: WindowKey) {
-        self.active = Some(key);
+        self.activate(key);
     }
 
     /// 测试用：跑一遍处理完事件后的那一步，返回窗口的请求和是否该结束事件循环。
@@ -46,5 +46,18 @@ impl Winc {
     /// 测试用：记下其他窗口开着的目录。
     pub(crate) fn remember_windows_for_test(&mut self) {
         self.remember_windows();
+    }
+
+    /// 测试用：取出各语言服务器进程的事件并交给各窗口，与唤醒事件到达后相同。
+    #[cfg(unix)]
+    pub(crate) fn poll_lsp_for_test(&mut self) {
+        self.shared.lsp.borrow_mut().drain(None);
+        self.deliver_lsp();
+    }
+
+    /// 测试用：是否有语言服务器进程在运行或进行关闭握手。
+    #[cfg(unix)]
+    pub(crate) fn lsp_running_for_test(&self) -> bool {
+        self.shared.lsp.borrow().running()
     }
 }

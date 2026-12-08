@@ -6,9 +6,9 @@ use super::*;
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TocList {
     /// 上一帧卡片的矩形；列表收起时为空。
-    pub card: winc_render::Rect,
+    pub card: cpui_render::Rect,
     /// 上一帧各行所占的矩形，即滚动条的轨道。
-    pub track: winc_render::Rect,
+    pub track: cpui_render::Rect,
     /// 列出的第一行、行数和标题的总数。
     pub first: usize,
     pub rows: usize,
@@ -151,7 +151,7 @@ impl App {
     /// 逐渐淡出的底色，标示跳转的目标。
     pub(in crate::app) fn press_toc(&mut self, target: TocTarget) {
         if target == TocTarget::Pin {
-            self.update_state(|state| state.markdown_toc_pinned = !state.markdown_toc_pinned);
+            self.update_state(move |state| state.markdown_toc_pinned = !state.markdown_toc_pinned);
             let pinned = self.state.markdown_toc_pinned;
             let clock = self.clock(crate::app::animation::TOC_PIN);
             self.preview.markdown.toc_pin = clock.map(|clock| (pinned, clock));
@@ -214,9 +214,17 @@ impl App {
         self.preview.markdown.anchor_flash = clock.map(|clock| ((top, height), clock));
     }
 
-    /// 将预览滚动到 `y`；分栏时左侧的文字随之滚动到对应位置。
+    /// 将预览滚动到 `y`，分栏时源代码随之滚动到对应位置。
     pub(crate) fn scroll_markdown_to(&mut self, y: f32) {
+        let before = self.preview.markdown.scroll();
         self.preview.markdown.scroll_to(y);
+        if (self.preview.markdown.scroll() - before).abs() > 0.0
+            && self.pointer.cursor_inside
+            && self.preview.markdown.drag.session.is_none()
+        {
+            self.preview.markdown.drag.dismissed_at = None;
+            self.refresh_hover();
+        }
         self.request_redraw();
         if shown_area(self).is_none_or(|a| a == self.layout.editor) {
             return;
@@ -231,7 +239,8 @@ impl App {
         };
         let line = laid.line_of_y(y, doc.text().line_count());
         set_scroll_line(doc, text_row(doc, line).clamp(0.0, max.max(0.0)));
-        self.preview.markdown.synced = Some((doc.id, doc.scroll_line, laid.height()));
+        let bottom = laid.height() - self.preview.markdown.area.h;
+        self.preview.markdown.synced = Some((doc.id, doc.scroll_line, bottom));
     }
 
     /// 滚动文字，使原文第 `line` 行（小数）位于顶部。
@@ -256,11 +265,13 @@ impl App {
             return;
         }
         self.preview.markdown.align = None;
-        let y = laid.y_of_line(text_line(doc), doc.text().line_count());
+        let lines = self.preview.markdown.lines.as_deref();
+        let (line, total) = preview_line(doc, lines, doc.scroll_line);
+        let y = laid.y_of_line(line, total);
         self.preview.markdown.scroll_to(y);
     }
 
-    /// 分栏时左侧文字滚动或预览重排后，将右侧滚动到对应位置。
+    /// 分栏时源代码滚动或预览重排后，将预览滚动到对应位置。
     ///
     /// 绘制预览之前调用。
     pub(crate) fn sync_markdown_scroll(&mut self) {
@@ -268,11 +279,25 @@ impl App {
         else {
             return;
         };
-        let now = (doc.id, doc.scroll_line, laid.height());
+        // 内容或预览区域的高度变化后同样重新对齐。
+        let bottom = laid.height() - self.preview.markdown.area.h;
+        let now = (doc.id, doc.scroll_line, bottom);
         if self.preview.markdown.synced == Some(now) {
             return;
         }
-        let y = laid.y_of_line(text_line(doc), doc.text().line_count());
+        let lines = self.preview.markdown.lines.as_deref();
+        let (line, total) = preview_line(doc, lines, doc.scroll_line);
+        // 文字滚到底时预览可能还没有到底（预览中折行更多）：余下的距离在文字的最后一屏中
+        // 按比例补上，两侧同时到底。
+        let max = self.max_scroll_line();
+        let screen = f64::from(self.scroll_track().h / self.fonts.line_height).min(max);
+        let (end, _) = preview_line(doc, lines, max);
+        let rest = (bottom - laid.y_of_line(end, total)).max(0.0);
+        let share = match screen > 0.0 {
+            true => ((doc.scroll_line - (max - screen)) / screen).clamp(0.0, 1.0),
+            false => 0.0,
+        };
+        let y = laid.y_of_line(line, total) + rest * share as f32;
         self.preview.markdown.scroll_to(y);
         self.preview.markdown.synced = Some(now);
     }

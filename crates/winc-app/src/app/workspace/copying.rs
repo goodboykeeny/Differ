@@ -5,8 +5,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use winc_editor::Copying;
-use winc_editor::paste::CopyError;
+use winc_editor::paste::{CopyError, DownloadOutcome};
 use winc_i18n::t;
+use winc_preview::image::size_label;
 
 use super::*;
 
@@ -39,22 +40,6 @@ impl Copies {
     }
 }
 
-/// 把字节数 `bytes` 写成便于阅读的大小：不足 1 KB 时写字节数，其余取一位小数（1 KB 为 1024
-/// 字节）。
-fn size_label(bytes: u64) -> String {
-    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
-    if bytes < 1024 {
-        return format!("{bytes} B");
-    }
-    let mut size = bytes as f64 / 1024.0;
-    let mut unit = 0;
-    while size >= 1024.0 && unit + 1 < UNITS.len() {
-        size /= 1024.0;
-        unit += 1;
-    }
-    format!("{size:.1} {}", UNITS[unit])
-}
-
 /// 复制 `copying` 的进度说明：正在复制的一项的名字和已复制的大小，单个文件时还有总大小；
 /// `download` 时说下载。
 fn progress_label(copying: &Copying, download: bool) -> String {
@@ -79,7 +64,7 @@ fn progress_label(copying: &Copying, download: bool) -> String {
 }
 
 /// 把一次复制的结果 `result` 分成复制好的各项和失败的原因（由 `failed` 写出）；`copying` 被取消时
-/// 不算失败，取消之前复制好的各项照常列出。
+/// 不算失败，取消之前复制好的各项仍然列出。
 pub(in crate::app) fn copy_outcome(
     result: Result<Vec<PathBuf>, CopyError>,
     copying: &Copying,
@@ -134,9 +119,7 @@ impl App {
             .retain(|(other, _)| !Arc::ptr_eq(other, copying));
         if copies.running.iter().all(|(other, _)| other.is_cancelled()) {
             copies.due = None;
-            if self.notice.action == Some(NoticeAction::CancelCopy) {
-                self.dismiss_notice();
-            }
+            self.dismiss_notice(NoticeKey::Copy);
         }
         if copying.is_cancelled() {
             self.flash(match download {
@@ -151,38 +134,65 @@ impl App {
     ///
     /// 目录连同其中的内容一起下载；重名时不覆盖，副本改名（见 `winc_editor::paste::copy_into`）。
     pub(in crate::app) fn download(&mut self, paths: Vec<PathBuf>, dir: PathBuf) {
-        let copy = move |copying: &Copying| {
-            let copied = winc_editor::paste::copy_into(&paths, &dir, copying);
-            copy_outcome(copied, copying, |path, error| {
-                t!(
-                    "workspace-download-failed",
-                    name = winc_editor::display_name(path),
-                    error = error.to_string()
-                )
-            })
-        };
-        let done = |(done, failure), copying| UserEvent::Downloaded(done, failure, copying);
-        if let Some((done, failure)) = self.spawn_copy(true, true, copy, done) {
-            self.downloaded(done, failure);
+        let copy =
+            move |copying: &Copying| winc_editor::paste::download_into(&paths, &dir, copying);
+        let done = |outcome, copying| UserEvent::Downloaded(outcome, copying);
+        if let Some(outcome) = self.spawn_copy(true, true, copy, done) {
+            self.downloaded(outcome, false);
         }
     }
 
-    /// 下载结束：失败时提示原因，否则提示下载了什么，按钮在文件管理器中显示下载到的地方；
-    /// `done` 是下载好的各项（失败或取消之前下载好的也在内）。
-    pub(in crate::app) fn downloaded(&mut self, done: Vec<PathBuf>, failure: Option<String>) {
-        if let Some(message) = failure {
-            self.notify(NoticeKind::Error, message);
-        } else if let Some(last) = done.last().cloned() {
-            let message = match done.as_slice() {
-                [one] => t!(
-                    "workspace-download-done-one",
-                    name = winc_editor::display_name(one)
-                ),
-                many => t!("workspace-download-done-many", count = many.len()),
-            };
-            self.notify_with(NoticeKind::Done, message, NoticeAction::Reveal(last));
-        }
+    /// 下载结束后提示结果：出错时提示出错位置和原因，否则提示已下载的内容，并提供在文件管理器中
+    /// 显示的按钮；有跳过的子项时一并列出，以警告级别提示。`canceled` 为真时不提示。
+    pub(in crate::app) fn downloaded(&mut self, outcome: DownloadOutcome, canceled: bool) {
         self.request_redraw();
+        if canceled {
+            return;
+        }
+        let DownloadOutcome {
+            done,
+            skipped,
+            failed,
+        } = outcome;
+        let list = (!skipped.is_empty()).then(|| skipped_list(&skipped));
+        if let Some((name, error)) = failed {
+            let error = error.to_string();
+            let failed = t!("workspace-download-failed", name = name, error = error);
+            let message = match list {
+                Some(paths) => t!(
+                    "workspace-download-failed-skipped",
+                    failed = failed,
+                    paths = paths
+                ),
+                None => failed,
+            };
+            self.notify(NoticeKind::Error, message);
+            return;
+        }
+        let Some(last) = done.last().cloned() else {
+            return;
+        };
+        let downloaded = match done.as_slice() {
+            [one] => t!(
+                "workspace-download-done-one",
+                name = winc_editor::display_name(one)
+            ),
+            many => t!("workspace-download-done-many", count = many.len()),
+        };
+        let (kind, message) = match list {
+            Some(paths) => {
+                let count = skipped.len();
+                let message = t!(
+                    "workspace-download-skipped",
+                    downloaded = downloaded,
+                    count = count,
+                    paths = paths
+                );
+                (NoticeKind::Warning, message)
+            }
+            None => (NoticeKind::Done, downloaded),
+        };
+        self.notify_with(kind, message, NoticeAction::Reveal(last));
     }
 
     /// 取消正在进行的各次复制：各自正在复制的一项停止，已复制完的各项保留。
@@ -195,26 +205,17 @@ impl App {
 
     /// 到时刻时显示或更新复制的进度，返回下一次的时刻；没有复制在进行时返回 `None`。
     ///
-    /// 显示最早开始的一次。右上角正显示着别的提示时不替换它，等它消失之后再显示。
+    /// 显示最早开始的一次。
     pub(in crate::app) fn copy_tick(&mut self, now: Instant) -> Option<Instant> {
         let due = self.panels.tree.copies.due?;
         if now < due {
             return Some(due);
         }
-        let ours = self.notice.action == Some(NoticeAction::CancelCopy);
         let running =
             (self.panels.tree.copies.running.iter()).find(|(copying, _)| !copying.is_cancelled());
         if let Some(message) = running.map(|(copying, download)| progress_label(copying, *download))
         {
-            if ours {
-                // 只换文字：提示条留在原处，不重新播放入场动画。
-                if self.notice.text.as_deref() != Some(message.as_str()) {
-                    self.notice.text = Some(message);
-                    self.request_redraw();
-                }
-            } else if self.notice.text.is_none() {
-                self.notify_pinned(message, NoticeAction::CancelCopy);
-            }
+            self.pin_notice(NoticeKey::Copy, message, NoticeAction::CancelCopy);
         }
         let next = now + PROGRESS_REFRESH;
         self.panels.tree.copies.due = Some(next);
@@ -222,16 +223,32 @@ impl App {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::size_label;
+/// 提示中最多列出的跳过项数；提示框宽度有限，超出部分只给出数目。
+const SKIPPED_SHOWN: usize = 3;
 
-    #[test]
-    fn sizes_are_written_with_one_decimal() {
-        assert_eq!(size_label(0), "0 B");
-        assert_eq!(size_label(1023), "1023 B");
-        assert_eq!(size_label(1024), "1.0 KB");
-        assert_eq!(size_label(66_000_000), "62.9 MB");
-        assert_eq!(size_label(3 << 30), "3.0 GB");
+/// 生成提示中的跳过项列表，超过 [`SKIPPED_SHOWN`] 项时只列出前几项。
+fn skipped_list(skipped: &[winc_editor::paste::Skipped]) -> String {
+    let shown = skipped.iter().take(SKIPPED_SHOWN).map(|item| {
+        t!(
+            "workspace-download-skipped-item",
+            name = item.name.clone(),
+            reason = item.reason.clone()
+        )
+    });
+    let paths = shown.collect::<Vec<_>>().join(t!("common-list-separator"));
+    match skipped
+        .len()
+        .checked_sub(SKIPPED_SHOWN)
+        .filter(|rest| *rest > 0)
+    {
+        Some(rest) => t!(
+            "workspace-download-skipped-more",
+            paths = paths,
+            rest = rest
+        ),
+        None => paths,
     }
 }
+
+#[cfg(test)]
+mod tests {}

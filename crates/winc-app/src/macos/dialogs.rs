@@ -2,6 +2,8 @@
 //!
 //! 面板和提示框以 sheet 形式挂在窗口上，不阻塞事件循环；弹出菜单在关闭后才返回。
 
+use objc2::runtime::Bool;
+
 use super::app_menu::{DELEGATE, MENU_ACTION, app_delegate};
 use super::files::{file_url, ns_string, url_path};
 use super::*;
@@ -14,6 +16,8 @@ pub enum Panel<'a> {
         files: bool,
         /// 起始目录。
         dir: Option<&'a Path>,
+        /// 只能选这些扩展名（不含点）的文件，不能选目录；为空时不限。
+        types: &'a [&'a str],
     },
     /// 保存：默认文件名和起始目录。
     Save {
@@ -27,7 +31,7 @@ pub enum Panel<'a> {
 /// 在窗口上弹出打开或保存面板（从标题栏滑下的 sheet），选择完成或取消后在主线程上调用 `done`；
 /// 取消时参数为 `None`。
 ///
-/// 立即返回，不阻塞事件循环。返回是否弹出了面板：窗口上已挂着 sheet，或无法取得 `NSWindow`
+/// 立即返回，不阻塞事件循环。返回是否弹出了面板：窗口上已有 sheet，或无法取得 `NSWindow`
 /// 时返回 `false`。
 pub fn show_panel(
     window: &Window,
@@ -58,12 +62,24 @@ pub fn show_panel(
 
         // 程序不是 .app 包时，系统按英文显示按钮，因此显式设置当前界面语言的文字。
         match panel {
-            Panel::Open { files, dir } => {
+            Panel::Open { files, dir, types } => {
                 if let Some(url) = dir.and_then(|dir| file_url(dir, true)) {
                     let () = msg_send![&*object, setDirectoryURL: &*url];
                 }
                 let () = msg_send![&*object, setCanChooseFiles: files];
-                let () = msg_send![&*object, setCanChooseDirectories: true];
+                let () = msg_send![&*object, setCanChooseDirectories: types.is_empty()];
+                let names: Vec<Retained<AnyObject>> =
+                    types.iter().filter_map(|name| ns_string(name)).collect();
+                if !names.is_empty() {
+                    let objects: Vec<*const AnyObject> =
+                        names.iter().map(Retained::as_ptr).collect();
+                    let array: *mut AnyObject = msg_send![
+                        class!(NSArray),
+                        arrayWithObjects: objects.as_ptr(),
+                        count: objects.len()
+                    ];
+                    let () = msg_send![&*object, setAllowedFileTypes: array];
+                }
                 let () = msg_send![&*object, setAllowsMultipleSelection: false];
                 if let Some(prompt) = ns_string(winc_i18n::t!("common-open")) {
                     let () = msg_send![&*object, setPrompt: &*prompt];
@@ -146,7 +162,7 @@ pub struct MenuItem<'a> {
 /// 菜单项左侧的图标：已绘制好的像素（预乘过透明度），`size` 是逻辑尺寸。
 pub struct MenuIcon<'a> {
     /// 图标的像素。
-    pub image: &'a Image,
+    pub image: &'a Snapshot,
     /// 图标的逻辑尺寸（宽，高）。
     pub size: (f32, f32),
 }
@@ -234,8 +250,8 @@ unsafe fn fill_menu(
             if subtitles && let Some(subtitle) = item.subtitle.and_then(ns_string) {
                 let () = msg_send![&*entry, setSubtitle: &*subtitle];
             }
-            if let Some(image) = item.icon.as_ref().and_then(icon_image) {
-                let () = msg_send![&*entry, setImage: &*image];
+            if let Some(icon) = &item.icon {
+                set_menu_icon(&entry, icon);
             }
             if let Some(tooltip) = item.tooltip.and_then(ns_string) {
                 let () = msg_send![&*entry, setToolTip: &*tooltip];
@@ -270,11 +286,29 @@ unsafe fn fill_menu(
     checked
 }
 
+/// 为菜单项 `entry` 设置图标 `icon`；图标转换失败时菜单项只有文字。
+///
+/// macOS 27 起系统默认隐藏菜单项的图片，需要声明始终显示；更早的系统没有该属性。
+pub(super) fn set_menu_icon(entry: &AnyObject, icon: &MenuIcon<'_>) {
+    let Some(image) = icon_image(icon) else {
+        return;
+    };
+    // SAFETY: `entry` 是主线程上有效的 NSMenuItem；`setPreferredImageVisibility:` 的参数是
+    // `NSInteger`，1 为始终显示，仅在对象响应该选择子时发送。
+    unsafe {
+        let () = msg_send![entry, setImage: &*image];
+        let hides: Bool = msg_send![entry, respondsToSelector: sel!(setPreferredImageVisibility:)];
+        if hides.as_bool() {
+            let () = msg_send![entry, setPreferredImageVisibility: 1isize];
+        }
+    }
+}
+
 /// 把图标转成 NSImage：像素拷贝进一张 sRGB 位图，图片的大小取逻辑尺寸，Retina 屏上按位图的
 /// 像素绘制。
 ///
 /// 像素数与宽高不符，或创建失败时返回 `None`。
-pub(super) fn icon_image(icon: &MenuIcon<'_>) -> Option<Retained<AnyObject>> {
+fn icon_image(icon: &MenuIcon<'_>) -> Option<Retained<AnyObject>> {
     let (w, h) = (icon.image.width as usize, icon.image.height as usize);
     if icon.image.pixels.len() != w * h {
         return None;
@@ -438,7 +472,7 @@ pub struct AlertButton<'a> {
 /// `message` 是粗体的主句，`detail` 是下方的小字（空串不显示），按钮从右向左排列（第一个是默认
 /// 按钮，按 ↩ 触发）。`suppression` 是按钮上方勾选框的文字（例如「不再询问」）和一开始是否勾上，
 /// 为 `None` 时没有勾选框。立即返回；点击按钮后以按钮序号（从 0 起）和勾选框是否勾选调用 `done`。
-/// 窗口上已挂着面板或提示框时不弹出，返回 `false`。
+/// 窗口上已有面板或提示框时不弹出，返回 `false`。
 pub fn alert(
     window: &Window,
     message: &str,
@@ -535,14 +569,18 @@ pub fn alert(
 
 /// 把 `stroke` 转成菜单项的快捷键：AppKit 的键字符和修饰键位。
 ///
-/// 无法表示的键（如小键盘键）返回 `None`。
+/// 无法表示的键（如小键盘键、鼠标键）返回 `None`。
 pub fn key_equivalent(stroke: crate::keymap::Stroke) -> Option<(String, usize)> {
     use crate::keymap::{KeyCode, Mods};
 
     // 功能键使用 AppKit 定义在 Unicode 私有区的字符（如 `NSUpArrowFunctionKey` 为 U+F700）。
     let key: char = match stroke.key {
         KeyCode::Char(c) => c,
-        KeyCode::Numpad(_) | KeyCode::Tap => return None,
+        KeyCode::Numpad(_)
+        | KeyCode::Tap
+        | KeyCode::MouseMiddle
+        | KeyCode::MouseBack
+        | KeyCode::MouseForward => return None,
         KeyCode::F(n) => char::from_u32(0xF704 + u32::from(n) - 1)?,
         KeyCode::Enter => '\r',
         KeyCode::Backspace => '\u{8}',

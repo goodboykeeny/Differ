@@ -18,6 +18,23 @@ fn names(language: &str, text: &str) -> Vec<String> {
 }
 
 #[test]
+fn jai_declarations_skip_local_bindings_comments_and_here_strings() {
+    let source = "Point :: struct {}\nusing B :: #import \"Basic\";\nLIMIT :: (2 + 3);\n\
+                  msg :: #string END\nfake :: () {}\nEND;\n\
+                  /* /* inner */\nhidden :: () {}\n*/\nmain::() {\n    x := LIMIT;\n}\n";
+    assert_eq!(
+        outline("jai", source),
+        [
+            ("Point".into(), "类型", None),
+            ("B".into(), "模块", None),
+            ("LIMIT".into(), "变量", None),
+            ("msg".into(), "变量", None),
+            ("main".into(), "函数", None),
+        ]
+    );
+}
+
+#[test]
 fn rust_items_and_impls() {
     // 样本的 `//!` 注释和块注释中各含有一个 `fn`，二者都不应被识别为符号。
     let text = "\
@@ -174,6 +191,10 @@ fn headings_sections_and_others() {
             "CREATE TABLE IF NOT EXISTS users (\n);\ncreate view v as select 1;\n"
         ),
         ["users", "v"]
+    );
+    assert_eq!(
+        names("cj", "struct P {\n    public mut func move() {}\n}\n"),
+        ["P", "move"]
     );
     assert!(names("json", "{\"a\": 1}").is_empty());
 }
@@ -432,4 +453,23 @@ namespace tools {
         "\n".repeat(20)
     );
     assert_eq!(names("hpp", &long), ["A"]);
+}
+
+/// 回归：Lua 长注释、长字符串中的行被当成定义。
+#[test]
+fn lua_long_brackets_hide_their_lines() {
+    let text = concat!(
+        "--[[\nfor var=exp1,exp2,exp3 do\nend\nvar 从 exp1 变化到 exp2\nlocal hidden = 1\n--]]\n",
+        "function get5x(x)\n    return 5 * x\nend\n",
+        "local text = [==[\nfunction inside()\n]] 还没有结束\n]==]\n",
+        "local a = [[同一行结束]] local b = 2\n",
+        "--[[ 同一行结束 ]]\nfunction after()\nend\n",
+    );
+    assert_eq!(names("lua", text), ["get5x", "after"]);
+    // 引号中的、行注释中不紧跟注释符的 `[[` 不是开头。
+    let text = concat!(
+        "local s = find(\"[[\", '\\'[[')\nfunction quoted()\nend\n",
+        "-- 见 [[ 的写法\nfunction commented()\nend\n",
+    );
+    assert_eq!(names("lua", text), ["quoted", "commented"]);
 }

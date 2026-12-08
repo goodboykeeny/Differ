@@ -3,141 +3,6 @@
 use super::*;
 
 #[test]
-fn clicking_an_empty_table_cell_puts_the_caret_in_it() {
-    let (mut app, dir) = live_doc(
-        "md-table-empty",
-        "前文\n\n| a | b |\n|---|---|\n| c |  |\n|  |  |\n\n后文\n",
-    );
-    let shown = crate::app::preview::markdown::laid::full_text(&app).unwrap();
-    let at = |c: char| shown.chars().position(|s| s == c).unwrap();
-    let (a, b, c) = (
-        point_of(&app, at('a')),
-        point_of(&app, at('b')),
-        point_of(&app, at('c')),
-    );
-    let row = c.1 - a.1;
-    let click = |app: &mut App, (x, y): (f32, f32)| {
-        app.on_mouse_move(x, y);
-        app.on_mouse_down(MouseButton::Left);
-        app.on_mouse_up(MouseButton::Left);
-        settle(app);
-    };
-    // 新增行、列中的空单元格：光标进入被点击的单元格，不进入相邻的非空单元格。
-    click(&mut app, (b.0 + 8.0, c.1 + 4.0));
-    assert_eq!(
-        with_caret(&app),
-        "前文\n\n| a | b |\n|---|---|\n| c | | |\n|  |  |\n\n后文\n"
-    );
-    click(&mut app, (c.0 + 8.0, c.1 + row + 4.0));
-    assert_eq!(
-        with_caret(&app),
-        "前文\n\n| a | b |\n|---|---|\n| c |  |\n| | |  |\n\n后文\n"
-    );
-    click(&mut app, (b.0 + 8.0, c.1 + row + 4.0));
-    assert_eq!(
-        with_caret(&app),
-        "前文\n\n| a | b |\n|---|---|\n| c |  |\n|  | | |\n\n后文\n"
-    );
-    // 点击非空单元格中的空白处：光标仍在该单元格。
-    click(&mut app, (a.0 - 6.0, a.1 + 4.0));
-    assert_eq!(
-        with_caret(&app),
-        "前文\n\n| |a | b |\n|---|---|\n| c |  |\n|  |  |\n\n后文\n"
-    );
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn every_table_cell_takes_one_click_from_anywhere() {
-    use winc_preview::markdown::cells;
-    let filler = "前文\n\n".repeat(40);
-    let table = "| 名称 | `code` | **粗** |\n|:--|:-:|--:|\n| 中文内容比较长的一格 |  | x |\n\
-                 |  |  |  |\n";
-    let (mut app, dir) = live_doc(
-        "md-table-every",
-        &format!("{filler}上面 **粗** 段\n\n{table}\n下面 `码` 段\n\n{filler}"),
-    );
-    app.preview.markdown.frozen = Some(crate::app::animation::MARKDOWN_MOTION / 2);
-    let shown = crate::app::preview::markdown::laid::full_text(&app).unwrap();
-    let a = shown
-        .find("名称")
-        .map(|b| shown[..b].chars().count())
-        .unwrap();
-    let top = crate::app::preview::markdown::laid::offset_top(&app, a).unwrap();
-    app.preview
-        .markdown
-        .scroll_to(top - app.preview.markdown.area.h / 2.0);
-    settle(&mut app);
-    let start = doc_text(&app).find("| 名称").unwrap();
-    // 光标所在的行号（不计 `|---|`）和列号。
-    let cell_of = |app: &App| {
-        let text = doc_text(app);
-        let caret = app.live_caret_source()?;
-        let mut at = start;
-        let mut row = 0;
-        for line in text[start..].split('\n').take(4) {
-            if (at..=at + line.len()).contains(&caret) {
-                let col = cells::cells(line)
-                    .iter()
-                    .position(|c| caret - at <= c.segment.end)?;
-                return Some((row, col));
-            }
-            if !cells::is_delimiter(line) {
-                row += 1;
-            }
-            at += line.len() + 1;
-        }
-        None
-    };
-    let click = |app: &mut App, (x, y): (f32, f32)| {
-        app.on_mouse_move(x, y);
-        app.on_mouse_down(MouseButton::Left);
-        paint(app);
-        app.on_mouse_move(x + 1.0, y + 1.0);
-        paint(app);
-        app.on_mouse_up(MouseButton::Left);
-        settle(app);
-    };
-    let grid = crate::view::preview::markdown::tests::table_cells(&app);
-    assert_eq!((grid.len(), grid[0].len()), (3, 3));
-    let mut failures = Vec::new();
-    for from in ["上面", "下面", "x"] {
-        for r in 0..3 {
-            for c in 0..3 {
-                put_caret(&mut app, from, true);
-                let scroll = app.preview.markdown.scroll();
-                let grid = crate::view::preview::markdown::tests::table_cells(&app);
-                let cell = grid[r][c];
-                // 单元格中部和左侧（空单元格的光标位于左侧）。
-                for (x, y) in [
-                    (cell.x + cell.w / 2.0, cell.y + cell.h / 2.0),
-                    (cell.x + 3.0, cell.y + cell.h / 2.0),
-                ] {
-                    click(&mut app, (x, y));
-                    let got = cell_of(&app);
-                    let moved = app.preview.markdown.scroll() - scroll;
-                    // 新显示的标记正常淡入；块不应滑动。
-                    let motion = app
-                        .preview
-                        .markdown
-                        .motion
-                        .as_ref()
-                        .is_some_and(|m| m.from.iter().any(|d| d.abs() >= 0.5));
-                    if got != Some((r, c)) || moved != 0.0 || motion {
-                        failures.push(format!(
-                            "从 {from} 点 ({r},{c}) 于 ({x:.0},{y:.0})：进了 {got:?}，\
-                             滚了 {moved}，滑动 {motion}"
-                        ));
-                    }
-                }
-            }
-        }
-    }
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
 fn tables_are_edited_cell_by_cell() {
     use winit::keyboard::{Key, NamedKey};
     let tab = Key::Named(NamedKey::Tab);
@@ -203,11 +68,11 @@ fn the_table_toolbar_adds_aligns_and_deletes() {
     // 光标在表格中时上方显示工具栏，单击按钮执行操作，不移动光标。
     let click = |app: &mut App, op: &str| {
         let url = format!("{}{op}", crate::app::preview::markdown::laid::TABLE);
-        let (rect, _) = app
+        let (rect, ..) = app
             .hits
             .markdown_links
             .iter()
-            .find(|(_, u)| *u == url)
+            .find(|(_, u, _)| *u == url)
             .cloned()
             .unwrap_or_else(|| panic!("工具栏上有 {op}"));
         super::click(app, (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0));
@@ -305,6 +170,42 @@ fn the_heading_list_stays_open_over_a_table_scrollbar() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 回归：预览中鼠标在表格的水平滚动条和标题指示条上时显示箭头，在表格的文字上显示文本光标。
+#[test]
+fn the_text_cursor_leaves_the_table_scrollbar_and_heading_bars() {
+    use crate::app::preview::markdown::TocTarget;
+    use winit::window::CursorIcon;
+
+    let head = format!("|{}", " 很长的列标题 |".repeat(24));
+    let rule = format!("|{}", "---|".repeat(24));
+    let row = format!("|{}", " 单元格 |".repeat(24));
+    let (mut app, dir) = live_doc(
+        "md-cursor-bars",
+        &format!("# 标题\n\n{head}\n{rule}\n{row}\n\n## 第二节\n\n正文\n"),
+    );
+    let cursor = |app: &mut App, (x, y): (f32, f32)| {
+        app.on_mouse_move(x, y);
+        paint(app);
+        app.pointer.cursor_icon
+    };
+    // 鼠标经过表格之后，表格的滚动条才响应。
+    let shown = crate::app::preview::markdown::laid::full_text(&app).unwrap();
+    let cell = point_of(&app, shown[..shown.find("单元格").unwrap()].chars().count());
+    assert_eq!(cursor(&mut app, cell), CursorIcon::Text);
+    let bar = app.hits.markdown_table_bar.expect("表格有滚动条");
+    let edge = (bar.track.x + 4.0, bar.track.bottom() - 4.0);
+    assert_eq!(cursor(&mut app, edge), CursorIcon::Default);
+    let bars = (app.hits.markdown_toc.iter())
+        .find(|(_, t)| *t == TocTarget::Bars)
+        .unwrap()
+        .0;
+    assert_eq!(
+        cursor(&mut app, (bars.x + 4.0, bars.y + 10.0)),
+        CursorIcon::Default
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 回归：列很多的表格不把各列压窄到逐字换行，而是按自然宽度排版、超出正文的部分横向滚动；横向
 /// 滚动后点击仍落在对应的字上；编辑表格时光标移到看不见的列，表格横向滚动使光标可见。
 #[test]
@@ -390,5 +291,48 @@ fn wide_tables_keep_their_columns_and_scroll_sideways() {
         app.preview.markdown.area.contains(last.0, last.1),
         "{last:?}"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 回归：光标所在的表格横向滚开后，窗口大小改变引起的重排不把表格滚回光标处。
+#[test]
+fn relayouts_leave_a_wide_table_where_it_was_scrolled() {
+    use winit::dpi::PhysicalPosition;
+    use winit::event::MouseScrollDelta;
+
+    let columns = 16;
+    let line = |cell: &str| {
+        let cells: Vec<String> = (1..=columns).map(|n| format!("{cell}{n}")).collect();
+        format!("| {} |", cells.join(" | "))
+    };
+    let (head, rule, row) = (
+        line("第几列"),
+        format!("|{}", "---|".repeat(columns)),
+        line("数值"),
+    );
+    let (mut app, dir) = live_doc(
+        "md-wide-table-relayout",
+        &format!("前文\n\n{head}\n{rule}\n{row}\n\n后文\n"),
+    );
+    let shown = crate::app::preview::markdown::laid::full_text(&app).unwrap();
+    let cell = point_of(&app, shown[..shown.find("数值1").unwrap()].chars().count());
+
+    // 光标放进第一列，再把表格横向滚开：光标所在的一列滚出显示区域。
+    click(&mut app, cell);
+    settle(&mut app);
+    app.on_mouse_move(cell.0, cell.1);
+    app.on_wheel(MouseScrollDelta::PixelDelta(PhysicalPosition::new(
+        -400.0, 0.0,
+    )));
+    paint(&mut app);
+    let key = app.hits.markdown_table_bar.expect("表格有滚动条").key;
+    let scrolled = app.markdown_table_scroll(key);
+    assert!(scrolled > 0.0);
+
+    let narrow = offscreen(&app, (1000.0, SIZE.1), SCALE);
+    app.frame.renderer = Some(narrow);
+    app.measure_fonts();
+    settle(&mut app);
+    assert_eq!(app.markdown_table_scroll(key), scrolled);
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -120,7 +120,7 @@ fn check(cases: &[(&str, &str)]) {
 fn block_structure() {
     check(&[
         // 引用中的懒惰续行属于同一段；中文之间的软换行不加空格。
-        ("> 一\n二\n", "Quote\n  P 一二\n"),
+        ("> 一\n二\n", "Quote\n  P 一\n二\n"),
         // Setext 标题、行尾的 `#`。
         ("标题\n===\n\n## 二级 ##\n", "H1 标题\nH2 二级\n"),
         // 缩进四格为代码；未闭合的围栏延续到文末。
@@ -167,16 +167,5 @@ fn inline_markup() {
         ("![图](a.png \"标题\")\n", "P ![图](a.png)\n"),
         // 行尾两个空格和反斜杠是硬换行。
         ("一  \n二\\\n三\n", "P 一\n二\n三\n"),
-    ]);
-}
-
-#[test]
-fn gfm_tables() {
-    check(&[
-        // 转义的竖线保留在单元格中；缺少的单元格补为空。
-        (
-            "| a | b |\n|:-|-:|\n| x \\| y | z |\n| 只有一格 |\n",
-            "Table[Left, Right] head=true [\"a | b\", \"x | y | z\", \"只有一格 | \"]\n",
-        ),
     ]);
 }

@@ -1,14 +1,11 @@
-//! 很小的窗口的测试：窗口比界面的各部分还小时照常布局、绘制和处理输入，不因几何退化而崩溃。
-
-use winc_render::Renderer;
+//! 很小的窗口的测试：窗口比界面的各部分还小时仍然布局、绘制和处理输入，不因几何退化而 panic。
 
 use super::*;
 use crate::keymap::Action;
 
 /// 把离屏界面的窗口改为 `size`（逻辑像素）并重新布局。
 fn resize(app: &mut App, size: (f32, f32)) {
-    let background = app.palette.frame_bg;
-    let renderer = Renderer::offscreen(size.0, size.1, SCALE, background, None, None).unwrap();
+    let renderer = offscreen(app, size, SCALE);
     app.frame.renderer = Some(renderer);
     app.relayout();
     app.clamp_scroll();
@@ -32,7 +29,7 @@ fn exercise(app: &mut App, size: (f32, f32)) {
 /// 回归：菜单打开时窗口缩到比菜单还小（最小化时窗口尺寸为 0）。
 #[test]
 fn an_open_menu_survives_a_window_smaller_than_itself() {
-    let dir = sample_folder("tiny-menu");
+    let dir = sample_folder("tiny-open-menu");
     let mut app = app_with(&dir.join("short.rs"), false);
     paint(&mut app);
     let at = tree_row_center(&app, 1);
@@ -59,7 +56,7 @@ fn an_open_menu_survives_a_window_smaller_than_itself() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 各种界面在很小的窗口里照常工作。
+/// 各种界面在很小的窗口里仍然工作。
 #[test]
 fn every_surface_survives_a_tiny_window() {
     type Scene = (&'static str, fn(&mut App));

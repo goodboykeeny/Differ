@@ -21,7 +21,7 @@ const COL_STRIDE: usize = 1024;
 
 /// 列索引一次至少向后延伸的字符数（字符），是 [`COL_STRIDE`] 的整数倍。
 ///
-/// 向右滚动时每隔这么多字符才读取一次，而不是每帧读取。
+/// 向右滚动时每隔该字符数才读取一次，而不是每帧读取。
 const EXTEND_MIN: usize = 64 * COL_STRIDE;
 
 /// 列索引一次最多读取的字符数（字符），是 [`COL_STRIDE`] 的整数倍：限制读取时占用的内存。
@@ -101,9 +101,17 @@ pub(crate) struct Limits<'a> {
     pub base: usize,
     /// 显示整行的行，不设上限；`None` 表示没有。
     pub whole: Option<&'a WholeLines>,
+    /// 各行的内联提示，断行时计入其显示宽度；`None` 表示没有。
+    pub inlays: Option<&'a crate::document::lsp::Inlays>,
 }
 
 impl Limits<'_> {
+    /// 第 `line` 行的虚拟宽度。
+    pub fn gaps(&self, line: usize) -> winc_core::text::Gaps<'_> {
+        self.inlays
+            .map_or(winc_core::text::Gaps::NONE, |inlays| inlays.gaps(line))
+    }
+
     /// 第 `line` 行的上限（字符）。
     pub fn of(&self, line: usize) -> usize {
         match self.whole {
@@ -244,7 +252,8 @@ impl Document {
             return;
         }
         self.whole.lines.toggle(line);
-        self.folds.rewrap(&self.text, line, &self.whole);
+        let inlays = self.lsp.as_deref().map(|lsp| &lsp.inlays);
+        self.folds.rewrap(&self.text, line, &self.whole, inlays);
     }
 
     /// 设置是否所有的行都显示整行，返回是否有变化。换行时整体重新断行。
@@ -253,11 +262,12 @@ impl Document {
             return false;
         }
         self.whole.all = all;
-        // 大文件换行时本来就按整行断开。
+        // 大文件换行时原本就按整行断开。
         if let (Some(wrap), false) = (self.wrap_width(), self.is_large()) {
             let limits = Limits {
                 base: self.wrap_limit(),
                 whole: Some(&self.whole),
+                inlays: self.lsp.as_deref().map(|lsp| &lsp.inlays),
             };
             self.folds
                 .set_wrap(&self.text, Some(wrap), limits, self.revision);

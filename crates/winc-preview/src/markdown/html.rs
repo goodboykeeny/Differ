@@ -39,11 +39,12 @@ impl Builder<'_> {
                 rest = after;
                 continue;
             }
-            if rest.starts_with('<')
-                && let Some(end) = rest.find('>')
+            if let Some(after) = rest.strip_prefix('<')
+                && opens_tag(after)
+                && let Some(end) = tag_end(rest, 1)
             {
-                self.tag(&rest[1..end], block);
-                rest = &rest[end + 1..];
+                self.tag(&rest[1..end - 1], block);
+                rest = &rest[end..];
                 continue;
             }
             // 文字到下一个 `<` 为止（行内 HTML 的文字不在这里，由 pulldown-cmark 当普通文字给出）。
@@ -86,8 +87,6 @@ impl Builder<'_> {
             ("br", _) => self.text("\n", 0),
             ("img", false) => {
                 let attr = |key: &str| attribute(tag, key);
-                let size =
-                    |key: &str| attr(key).and_then(|v| v.trim_end_matches("px").parse().ok());
                 // 图片来自 picture 时：其中的 source 声明的浅色地址优先于 img 的地址。
                 let (light, dark) = &mut self.sources;
                 // `style` 中写明的宽高优先于属性。
@@ -96,7 +95,7 @@ impl Builder<'_> {
                     url: light.take().or_else(|| attr("src")).unwrap_or_default(),
                     alt: attr("alt").unwrap_or_default(),
                     width: style.0.or_else(|| attr("width").and_then(|v| length(&v))),
-                    height: style.1.or_else(|| size("height")),
+                    height: style.1.or_else(|| attr("height").and_then(|v| pixels(&v))),
                     zoom: style.2,
                     dark: dark.take(),
                 };
@@ -306,25 +305,30 @@ impl Builder<'_> {
         if !name.eq_ignore_ascii_case("<pre") || !(after == '>' || after.is_whitespace()) {
             return None;
         }
-        let open = rest.find('>')?;
-        let close = rest
+        let open = tag_end(rest, 1)?;
+        let close = rest[open..]
             .to_ascii_lowercase()
             .find("</pre>")
-            .unwrap_or(rest.len());
-        let body = &rest[open + 1..close.max(open + 1)];
-        let mut lang = attribute(&rest[1..open], "class");
+            .map_or(rest.len(), |at| open + at);
+        let body = &rest[open..close];
+        let mut lang = attribute(&rest[1..open - 1], "class");
         let mut code = String::new();
         let mut s = body;
         while let Some(i) = s.find('<') {
             code.push_str(&s[..i]);
-            let Some(end) = s[i..].find('>') else {
+            if !opens_tag(&s[i + 1..]) {
+                code.push('<');
+                s = &s[i + 1..];
+                continue;
+            }
+            let Some(end) = tag_end(s, i + 1) else {
                 s = "";
                 break;
             };
             if lang.is_none() {
-                lang = attribute(&s[i + 1..i + end], "class");
+                lang = attribute(&s[i + 1..end - 1], "class");
             }
-            s = &s[i + end + 1..];
+            s = &s[end..];
         }
         code.push_str(s);
         let code = decode_entities(&code);
@@ -396,6 +400,37 @@ impl Builder<'_> {
 
 fn is_heading(name: &str) -> bool {
     matches!(name.as_bytes(), [b'h', b'1'..=b'6'])
+}
+
+/// `<` 之后的文字 `after` 是否开始一个标签：与 HTML 相同，`<` 后紧跟字母（标签名）、`/`、`!`
+/// 或 `?` 时才是标签，否则 `<` 是文字中的字符（如代码中的 `a < b`）。
+fn opens_tag(after: &str) -> bool {
+    after.starts_with(|c: char| c.is_ascii_alphabetic() || matches!(c, '/' | '!' | '?'))
+}
+
+/// 返回从 `from` 起结束标签的 `>` 之后的位置；属性值的引号之内的 `>` 不结束标签。
+///
+/// 与 HTML 相同，只有紧跟在 `=`（中间可有空白）之后的引号括起属性值；属性名和不加引号的属性值
+/// 中的引号是普通字符（如 `alt=it's`）。
+pub(super) fn tag_end(text: &str, from: usize) -> Option<usize> {
+    let mut chars = text[from..].char_indices();
+    let mut value = false;
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '>' => return Some(from + i + 1),
+            '"' | '\'' if value => {
+                chars.find(|&(_, q)| q == c)?;
+            }
+            '=' => {
+                value = true;
+                continue;
+            }
+            c if value && c.is_whitespace() => continue,
+            _ => {}
+        }
+        value = false;
+    }
+    None
 }
 
 /// 取 HTML 标签 `tag`（尖括号里的内容）中属性 `key` 的值；引号可有可无。
@@ -567,9 +602,7 @@ fn css_size(style: &str) -> (Option<Length>, Option<u32>, Option<u32>) {
         match key.trim().to_ascii_lowercase().as_str() {
             "width" => out.0 = length(value),
             "height" => {
-                out.1 = (value.trim_end_matches("px").trim().parse::<f32>().ok())
-                    .filter(|px| *px >= 1.0)
-                    .map(|px| px.round() as u32);
+                out.1 = pixels(value);
             }
             "zoom" => {
                 let percent = match value.strip_suffix('%') {
@@ -592,6 +625,18 @@ fn length(value: &str) -> Option<Length> {
         return (percent > 0.0)
             .then(|| Length::Percent((percent.min(100.0) * 100.0).round() as u32));
     }
-    let px: f32 = value.trim_end_matches("px").trim().parse().ok()?;
-    (px >= 1.0).then(|| Length::Px(px.round() as u32))
+    pixels(value).map(Length::Px)
+}
+
+/// HTML 中写明的宽度、高度的上限（逻辑像素）。
+///
+/// 数值取自文档，显示时按它分配像素。取自调参：16384 远大于窗口的尺寸，更大的值只会是
+/// 笔误或有意构造。
+pub(super) const MAX_PIXELS: f32 = 16_384.0;
+
+/// 以像素写的长度 `value`（可以带 `px`）：不足 1 像素或不是数时返回 `None`，不超过
+/// [`MAX_PIXELS`]。
+pub(super) fn pixels(value: &str) -> Option<u32> {
+    let px: f32 = value.trim().trim_end_matches("px").trim().parse().ok()?;
+    (px >= 1.0).then(|| px.min(MAX_PIXELS).round() as u32)
 }

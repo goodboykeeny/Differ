@@ -19,8 +19,9 @@ pub(in crate::view) use area::{blame_ages, draw_blame_cell};
 use area::draw_text_area;
 pub(super) use caret::*;
 pub(super) use glyphs::*;
-pub(crate) use minimap::MinimapRows;
+pub(crate) use minimap::MinimapCache;
 pub(in crate::view) use picture::*;
+pub(in crate::view) use placeholder::draw_waiting;
 use placeholder::*;
 pub(crate) use ruler::*;
 use sticky::*;
@@ -37,18 +38,48 @@ use winc_editor::PictureState;
 use winc_editor::Unsupported;
 use winc_i18n::t;
 use winc_preview::image::Source;
-use winc_syntax::{LineState, TokenKind};
+use winc_syntax::TokenKind;
 
 use super::*;
 use crate::app::{BraceKey, Focus, MARK_W, PlaceholderAction, fold_column, mark_x, ruler_rows};
 use crate::layout::{GIT_LANE, MARK_LANE, Ruler, editor_content_height};
 use crate::system;
 
-/// 每帧最多向后推算高亮状态的行数（行）。
+/// 行号栏里问题圆点的直径（逻辑像素，6）：LaTeX 编译出错的行和带语言服务器诊断的行。
 ///
-/// 取自调参：跳到长文件靠后的位置时推算分多帧完成，该行数与粘滞滚动的推算合计约 16 ms
-/// （约一次屏幕刷新），期间界面保持响应。
-pub(super) const HIGHLIGHT_BUDGET: usize = 4_000;
+/// 与书签标记同宽，放在书签的位置；诊断说明卡片中的级别圆点同样大小。
+pub(in crate::view) const PROBLEM_DOT: f32 = 6.0;
+
+/// 返回诊断级别的轻重，数值越大越严重；一行有多条诊断时，行号栏按最严重的一条着色。
+///
+/// 未标明级别的诊断按警告处理。
+pub(in crate::view) fn severity_rank(severity: Option<winc_lsp::Severity>) -> u8 {
+    use winc_lsp::Severity;
+    match severity {
+        Some(Severity::Error) => 3,
+        Some(Severity::Warning) | None => 2,
+        Some(Severity::Information) => 1,
+        Some(Severity::Hint) => 0,
+    }
+}
+
+/// 返回诊断级别在行号栏问题圆点和诊断说明中的颜色。
+///
+/// 未标明级别的诊断按警告着色。
+pub(in crate::view) fn severity_color(p: &Palette, severity: Option<winc_lsp::Severity>) -> Color {
+    use winc_lsp::Severity;
+    match severity {
+        Some(Severity::Error) => p.error,
+        Some(Severity::Warning) | None => p.warning,
+        Some(Severity::Information) => p.accent,
+        Some(Severity::Hint) => p.text_muted,
+    }
+}
+
+/// 每帧最多解析括号对的行数（行）。
+///
+/// 取自调参：跳到长文件靠后的位置时解析分多帧完成，期间界面保持响应。
+pub(super) const BRACKET_BUDGET: usize = 4_000;
 
 /// 查找匹配括号时，向前或向后最多扫描的字符数（字符）。
 ///
@@ -60,6 +91,16 @@ const BRACE_SCAN_LIMIT: usize = 20_000;
 /// 当前标签是图片、SVG、Markdown 的预览或无法显示的文件时，改为绘制相应的预览或说明；
 /// 没有标签时绘制开始页或欢迎页。
 pub(super) fn draw_editor(app: &mut App, frame: &mut Frame<'_>) {
+    // 文字区自己裁剪，悬停卡片等可以伸出编辑区；其余视图（开始页、预览、差异、日志、十六进制）
+    // 都裁剪在编辑区内，终端最大化后编辑区为零宽、零高时一点也不画。
+    let area = app.layout.editor;
+    if let Some(index) = frame.within(area, |frame| draw_surface(app, frame)) {
+        draw_text_area(app, frame, index);
+    }
+}
+
+/// 绘制编辑区中文字区以外的视图；当前标签显示文字时不绘制，返回它的下标。
+fn draw_surface(app: &mut App, frame: &mut Frame<'_>) -> Option<usize> {
     // Markdown、PDF 预览绘制时重新填充；预览不显示时若仍保留，滚轮和点击事件会被预览接收。
     app.preview.markdown.area = Rect::default();
     app.preview.pdf.area = Rect::default();
@@ -73,10 +114,13 @@ pub(super) fn draw_editor(app: &mut App, frame: &mut Frame<'_>) {
         // 欢迎页（常用操作及其快捷键）。
         if app.editor.workspace.is_none() {
             workspace::start::draw(app, frame);
+        } else if app.restoring_tabs() {
+            let area = app.layout.editor;
+            draw_waiting(app, frame, area, t!("workspace-restoring-tabs"));
         } else {
             draw_welcome(app, frame);
         }
-        return;
+        return None;
     };
 
     match app.editor.documents[index].picture.clone() {
@@ -84,10 +128,10 @@ pub(super) fn draw_editor(app: &mut App, frame: &mut Frame<'_>) {
             let id = app.editor.documents[index].id;
             let area = app.layout.editor;
             draw_picture(app, frame, id, &picture, area);
-            return;
+            return None;
         }
         // 仍在后台解码时留空，解码完成后重新绘制。
-        Some(PictureState::Loading) => return,
+        Some(PictureState::Loading) => return None,
         Some(PictureState::Failed(reason)) => {
             app.preview.picture_cache = None;
             let message = t!("editor-preview-failed", reason = reason);
@@ -97,7 +141,7 @@ pub(super) fn draw_editor(app: &mut App, frame: &mut Frame<'_>) {
                 message,
                 &[(PlaceholderAction::ShowSource, t!("editor-show-source"))],
             );
-            return;
+            return None;
         }
         None => {}
     }
@@ -111,7 +155,7 @@ pub(super) fn draw_editor(app: &mut App, frame: &mut Frame<'_>) {
                 let message = t!("editor-preview-failed", reason = reason);
                 let actions = [
                     (Retry, t!("editor-retry")),
-                    (OpenWithDefaultApp, t!("editor-open-with-default-app")),
+                    (OpenWithDefaultApp, t!("common-open-with-default-app")),
                 ];
                 draw_placeholder(app, frame, message, &actions);
             }
@@ -120,7 +164,7 @@ pub(super) fn draw_editor(app: &mut App, frame: &mut Frame<'_>) {
                 super::preview::markdown::draw(app, frame, area);
             }
         }
-        return;
+        return None;
     }
     // 阅读标签：内容取回之前提示正在读取，未能取回时说明并给出重试和在浏览器中查看的按钮，
     // 取回后显示排版后的 Markdown。
@@ -149,7 +193,7 @@ pub(super) fn draw_editor(app: &mut App, frame: &mut Frame<'_>) {
                 super::preview::markdown::draw(app, frame, area);
             }
         }
-        return;
+        return None;
     }
     // PDF：逐页显示；打开失败时说明原因。
     if app.editor.documents[index].unsupported == Some(Unsupported::Pdf) {
@@ -159,7 +203,7 @@ pub(super) fn draw_editor(app: &mut App, frame: &mut Frame<'_>) {
                 let message = t!("editor-preview-failed", reason = reason);
                 let actions = [
                     (Retry, t!("editor-retry")),
-                    (OpenWithDefaultApp, t!("editor-open-with-default-app")),
+                    (OpenWithDefaultApp, t!("common-open-with-default-app")),
                 ];
                 draw_placeholder(app, frame, message, &actions);
             }
@@ -168,7 +212,7 @@ pub(super) fn draw_editor(app: &mut App, frame: &mut Frame<'_>) {
                 super::preview::pdf::draw(app, frame, area);
             }
         }
-        return;
+        return None;
     }
     let doc = &app.editor.documents[index];
     if let Some(view) = doc.table.as_deref().filter(|_| !doc.shows_text()) {
@@ -186,7 +230,7 @@ pub(super) fn draw_editor(app: &mut App, frame: &mut Frame<'_>) {
                 let actions: &[(PlaceholderAction, &str)] = if workbook {
                     &[
                         (Retry, t!("editor-retry")),
-                        (OpenWithDefaultApp, t!("editor-open-with-default-app")),
+                        (OpenWithDefaultApp, t!("common-open-with-default-app")),
                     ]
                 } else {
                     &[(ShowSource, t!("editor-show-source"))]
@@ -194,31 +238,42 @@ pub(super) fn draw_editor(app: &mut App, frame: &mut Frame<'_>) {
                 draw_placeholder(app, frame, message, actions);
             }
         }
-        return;
+        return None;
     }
     let doc = &app.editor.documents[index];
-    if doc.preview_kind() == Some(winc_editor::PreviewKind::Markdown)
+    if doc
+        .preview_kind()
+        .is_some_and(winc_editor::PreviewKind::typeset)
         && doc.preview_mode() == winc_editor::PreviewMode::Preview
     {
         let area = app.layout.editor;
-        super::preview::markdown::draw(app, frame, area);
-        return;
+        if doc.preview_kind() == Some(winc_editor::PreviewKind::Latex) {
+            super::preview::latex::draw(app, frame, area);
+        } else {
+            super::preview::markdown::draw(app, frame, area);
+        }
+        return None;
     }
-    // 分栏预览时缓存中保存的是右半部分的图片（`draw_split`），不清除。
+    // 分栏时保留预览图片的缓存供 `draw_split` 使用。
     if app.layout.split.w <= 0.0 {
         app.preview.picture_cache = None;
     }
     if app.editor.documents[index].diff.is_some() {
         diff::draw_diff(app, frame, index);
-        return;
+        return None;
     }
     if app.editor.documents[index].log.is_some() {
-        super::git::log::draw_log(app, frame, index);
-        return;
+        let id = app.editor.documents[index].id;
+        super::git::log::draw_log(app, frame, id);
+        return None;
+    }
+    if app.combined_active() {
+        diff::combined::draw_combined(app, frame, index);
+        return None;
     }
     if app.editor.documents[index].hex.is_some() {
         hex::draw_hex(app, frame, index);
-        return;
+        return None;
     }
     // 文件仍在读取（仅读取耗时较长时执行到此处）：提示正在读取的文件名和读了多少。
     if app.editor.documents[index].is_pending() {
@@ -227,7 +282,7 @@ pub(super) fn draw_editor(app: &mut App, frame: &mut Frame<'_>) {
             Some(fraction) => draw_reading(app, frame, &name, fraction),
             None => draw_placeholder(app, frame, t!("editor-reading", name = name), &[]),
         }
-        return;
+        return None;
     }
     if let Some(reason) = app.editor.documents[index].unsupported.clone() {
         use PlaceholderAction::*;
@@ -235,12 +290,12 @@ pub(super) fn draw_editor(app: &mut App, frame: &mut Frame<'_>) {
             Unsupported::Binary(_) => &[
                 (ShowHex, t!("editor-show-hex")),
                 (OpenAsText, t!("editor-open-anyway")),
-                (OpenWithDefaultApp, t!("editor-open-with-default-app")),
+                (OpenWithDefaultApp, t!("common-open-with-default-app")),
                 (Reveal, system::reveal_label()),
             ],
             Unsupported::TooLarge(_) => &[
                 (ShowHex, t!("editor-show-hex")),
-                (OpenWithDefaultApp, t!("editor-open-with-default-app")),
+                (OpenWithDefaultApp, t!("common-open-with-default-app")),
                 (Reveal, system::reveal_label()),
             ],
             Unsupported::Unreadable(_)
@@ -254,37 +309,11 @@ pub(super) fn draw_editor(app: &mut App, frame: &mut Frame<'_>) {
             ],
         };
         draw_placeholder(app, frame, reason.to_string(), actions);
-        return;
+        return None;
     }
 
-    draw_text_area(app, frame, index);
+    Some(index)
 }
 
 #[cfg(test)]
 mod tests;
-
-/// 长行的着色结果，跨帧复用。
-///
-/// 不换行时每个可见行都要为前 `MAX_LINE_CHARS` 个字符着色，一屏数十条超长行逐帧重新分析
-/// 会占去大部分帧时间。只缓存不短于 [`LONG_TOKENS_MIN`] 的行，最多 [`LONG_TOKENS_LINES`] 行，
-/// 按最近使用淘汰。
-#[derive(Default)]
-pub(crate) struct LineTokens {
-    pub(super) entries: Vec<(TokensKey, Vec<winc_syntax::Token>, winc_syntax::LineState)>,
-}
-
-/// [`LineTokens`] 的键：（文档，版本，行号，着色的字符数，行首状态，语言的标识）。
-pub(super) type TokensKey = (
-    winc_editor::DocumentId,
-    u64,
-    usize,
-    usize,
-    winc_syntax::LineState,
-    &'static str,
-);
-
-/// 着色结果需要缓存的行的最短长度（字符）：更短的行重新分析的开销可以忽略。
-pub(super) const LONG_TOKENS_MIN: usize = 1_000;
-
-/// [`LineTokens`] 最多缓存的行数（行）：足以容纳编辑区和缩略图同时显示的长行。
-pub(super) const LONG_TOKENS_LINES: usize = 512;

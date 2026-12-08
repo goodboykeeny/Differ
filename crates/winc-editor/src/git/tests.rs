@@ -4,9 +4,15 @@
 //! 依赖本机 `git` 的测试在找不到 `git` 时跳过。
 
 use super::*;
+use fixtures::{fixture_command, init_repo, remove_repo, set_identity};
 
+mod commit;
+mod discover;
+pub(super) mod fixtures;
 mod history;
 mod locate;
+mod pathspec;
+mod pending;
 mod tasks;
 
 fn root() -> PathBuf {
@@ -91,17 +97,6 @@ fn parses_branch_and_every_kind_of_entry() {
 }
 
 #[test]
-fn detached_head_shows_the_short_commit() {
-    let output = "# branch.oid 1234567890abcdef\0# branch.head (detached)\0";
-    let status = parse_status(output.as_bytes(), &root()).unwrap();
-    assert_eq!(status.head, Some(Head::Detached("1234567".into())));
-    assert_eq!(status.oid.as_deref(), Some("1234567890abcdef"));
-    let unborn = "# branch.oid (initial)\0# branch.head main\0";
-    let status = parse_status(unborn.as_bytes(), &root()).unwrap();
-    assert_eq!(status.head, Some(Head::Branch("main".into())));
-}
-
-#[test]
 fn status_keeps_only_the_first_changes_past_the_limit() {
     // 未被忽略的大目录：只保留前 `STATUS_LIMIT` 个，并标记为截断。
     // 超出上限后重命名的原路径仍被读取，之后的字段不错位。
@@ -116,38 +111,22 @@ fn status_keeps_only_the_first_changes_past_the_limit() {
     assert_eq!(status.ignored, [root().join("target")]);
 }
 
+/// 已暂存的删除只指删除已在暂存区、工作区没有其余变化的条目：这类条目提交时不再交给
+/// `git add`。
 #[test]
-fn directories_take_the_most_visible_state_but_not_deletions() {
-    let entry = |path: &str, staged, unstaged| Entry {
-        path: root().join(path),
+fn only_deletions_with_nothing_else_unstaged_count_as_staged() {
+    let entry = |staged, unstaged| Entry {
+        path: root().join("a.rs"),
         from: None,
         staged,
         unstaged,
         is_dir: false,
     };
-    let status = Status {
-        entries: vec![
-            // 路径有三层：各级目录都要有标记，不能只标直接父目录。
-            entry("a/b/c/x.rs", None, Some(Change::Untracked)),
-            entry("a/y.rs", Some(Change::Added), Some(Change::Modified)),
-            entry("c/gone.rs", None, Some(Change::Deleted)),
-            // 优先级低的条目在前、高的在后：上层目录的标记取优先级最高的那一个。
-            entry("d/e/new.rs", None, Some(Change::Untracked)),
-            entry("d/e/f/edit.rs", None, Some(Change::Modified)),
-        ],
-        ..Status::default()
-    };
-    let map = status.decorations(&root());
-    let at = |p: &str| map.get(&root().join(p)).copied();
-    assert_eq!(at("a/b/c"), Some(Change::Untracked));
-    assert_eq!(at("a/b"), Some(Change::Untracked));
-    assert_eq!(at("a"), Some(Change::Modified));
-    assert_eq!(at("a/y.rs"), Some(Change::Modified));
-    assert_eq!(at("c"), None);
-    assert_eq!(at("d/e/f"), Some(Change::Modified));
-    assert_eq!(at("d/e"), Some(Change::Modified));
-    assert_eq!(at("d"), Some(Change::Modified));
-    assert_eq!(map.get(&root()), None);
+    assert!(entry(Some(Change::Deleted), None).staged_deletion());
+    // 删除还没有暂存、暂存后又改动了工作区中的同名文件，或暂存的是其他变化：都不算。
+    assert!(!entry(None, Some(Change::Deleted)).staged_deletion());
+    assert!(!entry(Some(Change::Deleted), Some(Change::Untracked)).staged_deletion());
+    assert!(!entry(Some(Change::Modified), Some(Change::Deleted)).staged_deletion());
 }
 
 #[test]
@@ -251,45 +230,15 @@ fn failures_read_utf16_messages_from_wsl() {
     assert_eq!(failure(&message), "There is no distribution");
 }
 
-#[test]
-fn failures_pick_the_line_that_explains() {
-    let push = b"To github.com:a/b.git\n ! [rejected]        main -> main (fetch first)\n\
-                     error: failed to push some refs to 'github.com:a/b.git'\nhint: Updates were rejected\n";
-    // 被拒绝的那一行说明要先拉取，比「failed to push」更能说明原因。
-    assert_eq!(
-        failure(push),
-        "! [rejected]        main -> main (fetch first)"
-    );
-    assert_eq!(
-        failure(b"\nfatal: not a git repository\n"),
-        "not a git repository"
-    );
-    // 以冒号结尾的说明后面是 `git` 列出的文件，接在冒号后面，多于三个时其余写成省略号；其后
-    // 不缩进的提示不算。翻译后的说明以全角冒号结尾，同样处理。
-    let untracked = b"error: The following untracked working tree files would be overwritten \
-                      by merge:\n\tnew.txt\n\tsrc/lib.rs\nPlease move or remove them before you merge.\n\
-                      Aborting\n";
-    assert_eq!(
-        failure(untracked),
-        "The following untracked working tree files would be overwritten by merge: new.txt, \
-         src/lib.rs"
-    );
-    let many = "error: 工作区中下列未跟踪的文件将会因为合并操作而被覆盖：\n\ta\n\tb\n\tc\n\td\n";
-    assert_eq!(
-        failure(many.as_bytes()),
-        "工作区中下列未跟踪的文件将会因为合并操作而被覆盖：a, b, c, …"
-    );
-    assert_eq!(
-        summary(b"Updating a..b\nFast-forward\n file | 1 +\n"),
-        "file | 1 +"
-    );
-}
-
 /// 返回不依赖本机全局配置的 `git`：给定提交身份，关掉提交签名。
 ///
 /// 找不到 `git` 时返回 `None`。
 pub(super) fn real_git() -> Option<Git> {
-    real_git_with(None)
+    static GIT: std::sync::OnceLock<Option<Git>> = std::sync::OnceLock::new();
+    let mut git = GIT.get_or_init(|| real_git_with(None)).clone()?;
+    // 信任状态由各测试独立维护。
+    git.trust = Arc::default();
+    Some(git)
 }
 
 /// 同 [`real_git`]，`program` 是代替 `git` 运行的程序（模拟旧版本的脚本）。
@@ -309,6 +258,13 @@ pub(super) fn real_git_with(program: Option<&str>) -> Option<Git> {
     Git::find_with(&Shell::with_vars(vars), program).ok()
 }
 
+/// 复用本机程序的探测结果，用指定的环境运行命令。
+pub(super) fn git_with_shell(shell: Shell) -> Option<Git> {
+    let mut git = real_git()?;
+    git.shell = shell;
+    Some(git)
+}
+
 /// 同 [`real_git`]，也不读系统和用户的 Git 配置：Git for Windows 在系统配置里写了
 /// `pull.rebase` 等设置，按「没有配置」判断的测试要用它。
 ///
@@ -321,7 +277,7 @@ fn unconfigured_git() -> Option<Git> {
     let missing = crate::test_util::scratch("no-global-config").join("gitconfig");
     vars.push(("GIT_CONFIG_NOSYSTEM".into(), "1".into()));
     vars.push(("GIT_CONFIG_GLOBAL".into(), missing.into_os_string()));
-    Git::find(&Shell::with_vars(vars)).ok()
+    git_with_shell(Shell::with_vars(vars))
 }
 
 /// 在临时目录里建立一个真实的仓库并运行 `git`。
@@ -353,7 +309,7 @@ fn runs_the_real_git() {
             .success();
         assert!(ok, "git {args:?}");
     };
-    sh(&["init", "-q", "-b", "main"]);
+    init_repo(&dir);
     std::fs::write(dir.join("src/a.rs"), "one\n").unwrap();
     sh(&["add", "."]);
     sh(&["commit", "-q", "-m", "first"]);
@@ -518,7 +474,7 @@ fn runs_the_real_git() {
         Err("此仓库未配置远程仓库".to_owned())
     );
 
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = remove_repo(&dir);
 }
 
 /// 还没有提交过的仓库里只提交一部分；提交被拒绝时暂存区恢复原样；取内容时「没有该文件」
@@ -607,7 +563,7 @@ fn risk_fingerprints_stay_the_same_across_versions() {
     );
     assert_eq!(risks.fingerprint, 0x1b4d_c5af_9d50_b560);
 
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = remove_repo(&dir);
 }
 
 /// 分别读出的各范围配置拼成 `--show-scope` 的格式；只有仓库的配置开启了
@@ -638,7 +594,7 @@ fn scopes_read_one_by_one_join_like_show_scope() {
 #[test]
 fn reading_scopes_one_by_one_finds_the_same_risks() {
     let shell = Shell::with_vars(std::env::vars_os().collect());
-    let Ok(git) = Git::find(&shell) else {
+    let Some(git) = git_with_shell(shell) else {
         return;
     };
     let dir = crate::test_util::scratch("trust-scopes");
@@ -654,7 +610,7 @@ fn reading_scopes_one_by_one_finds_the_same_risks() {
             .success();
         assert!(ok, "git {args:?}");
     };
-    sh(&["init", "-q", "-b", "main"]);
+    init_repo(&root);
     sh(&["config", "core.fsmonitor", "sh -c true"]);
     sh(&["config", "core.hooksPath", "tools/hooks"]);
     std::fs::write(root.join(".git/extra"), "[filter \"x\"]\n\tclean = cat\n").unwrap();
@@ -674,7 +630,7 @@ fn reading_scopes_one_by_one_finds_the_same_risks() {
     );
     assert_eq!(found, expected);
 
-    // 不认识 `--show-scope` 的 `git`（按 2.25 的样子以 129 退出）：检查照常得出同样的结果。
+    // 不认识 `--show-scope` 的 `git`（按 2.25 的样子以 129 退出）：检查仍然得出同样的结果。
     #[cfg(unix)]
     {
         let fake = dir.join("old-git");
@@ -682,13 +638,13 @@ fn reading_scopes_one_by_one_finds_the_same_risks() {
                     echo \"error: unknown option \\`show-scope'\" >&2; exit 129\n  fi\ndone\n\
                     exec git \"$@\"\n";
         winc_backend::testing::write_script(&fake, body);
-        let old = Git::find_with(&shell, Some(&fake.to_string_lossy())).unwrap();
+        let old = Git::find_with(&git.shell, Some(&fake.to_string_lossy())).unwrap();
         let inspected = old.inspect(&root).unwrap();
         assert_eq!(inspected.items, expected.items);
         assert_eq!(inspected.fingerprint, expected.fingerprint);
     }
 
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = remove_repo(&dir);
 }
 
 /// 回归：设置 `core.hooksPath` 后仍按 `.git/hooks` 判断，配置目录里的钩子内容变化时不会
@@ -707,6 +663,12 @@ fn risks_follow_the_configured_hooks_path() {
     };
     hook(&custom, "a");
     hook(&default, "x");
+    // 名字不是钩子名的可执行文件（备份、示例）不会运行，不计入。
+    for name in ["pre-push.bak-lfs", "pre-commit.sample"] {
+        let path = custom.join(name);
+        std::fs::write(&path, "b").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
     let local = b"local\0core.hookspath\n.husky/\0";
     let home = root.join("home");
     let risks = |out: &[u8]| parse_risks(out, &root, Some(&default), Some(&home));
@@ -737,17 +699,39 @@ fn risks_follow_the_configured_hooks_path() {
     let global = format!("global\0core.hookspath\n{}\0", custom.display());
     assert!(risks(global.as_bytes()).is_empty());
 
-    let _ = std::fs::remove_dir_all(&root);
+    let _ = remove_repo(&root);
+}
+
+/// 回归（#515）：远端主机上的仓库，用户全局设置的钩子目录（`/home/…`）在 Windows 上不算绝对
+/// 路径，被当成仓库的钩子，提交、切换分支都要求先信任。路径按仓库所在系统的写法解析。
+#[test]
+fn hooks_paths_of_a_remote_repository_use_its_system_paths() {
+    let target = winc_backend::Target::new("dev").unwrap();
+    let at = |path: &str| winc_backend::virtual_path(&target, path.as_bytes());
+    let root = at("/home/dev/repo");
+    let hooks = |out: &[u8]| hooks_dir(out, &root, None, None);
+    assert_eq!(
+        hooks(b"global\0core.hookspath\n/home/dev/.git-global-hooks\0"),
+        None
+    );
+    assert_eq!(hooks(b"system\0core.hookspath\n/etc/git-hooks\0"), None);
+    let local = hooks(b"local\0core.hookspath\n/srv/hooks\0");
+    assert_eq!(local, Some((at("/srv/hooks"), "/srv/hooks".to_owned())));
+    let relative = hooks(b"worktree\0core.hookspath\n.husky/\0");
+    assert_eq!(
+        relative,
+        Some((at("/home/dev/repo/.husky"), ".husky".to_owned()))
+    );
 }
 
 /// 仓库的配置里有过滤器和 fsmonitor 命令、hooks 目录里有钩子：信任之前读状态、取内容都
-/// 不运行它们，提交被拒绝；信任之后照常运行。
+/// 不运行它们，提交被拒绝；信任之后仍然运行。
 ///
 /// 找不到 `git` 时跳过。
 #[test]
 fn untrusted_repository_commands_do_not_run() {
     let shell = Shell::with_vars(std::env::vars_os().collect());
-    let Ok(git) = Git::find(&shell) else {
+    let Some(git) = git_with_shell(shell) else {
         return;
     };
     let dir = crate::test_util::scratch("trust");
@@ -763,10 +747,8 @@ fn untrusted_repository_commands_do_not_run() {
             .success();
         assert!(ok, "git {args:?}");
     };
-    sh(&["init", "-q", "-b", "main"]);
-    sh(&["config", "user.name", "t"]);
-    sh(&["config", "user.email", "t@t"]);
-    sh(&["config", "commit.gpgsign", "false"]);
+    init_repo(&root);
+    set_identity(&root, "t", "t@t");
     std::fs::write(root.join(".gitattributes"), "*.t filter=x\n").unwrap();
     std::fs::write(root.join("a.t"), "hi\n").unwrap();
     sh(&["add", "."]);
@@ -816,7 +798,13 @@ fn untrusted_repository_commands_do_not_run() {
             .is_some_and(|r| r.items.contains(&"hooks/pre-commit".to_owned()))
     );
 
-    let _ = std::fs::remove_dir_all(&dir);
+    // 信任所有仓库时不再要求确认；关闭后恢复。
+    git.trust_all(true);
+    assert!(git.untrusted(&root).is_none() && git.known_untrusted(&root).is_none());
+    git.trust_all(false);
+    assert!(git.known_untrusted(&root).is_some());
+
+    let _ = remove_repo(&dir);
 }
 
 /// 只读命令不验证签名（`gpg.program`），逐行追溯不使用 textconv：这两项配置都会运行
@@ -824,21 +812,19 @@ fn untrusted_repository_commands_do_not_run() {
 #[test]
 fn reading_runs_no_signature_or_textconv_program() {
     let shell = Shell::with_vars(std::env::vars_os().collect());
-    let Ok(git) = Git::find(&shell) else {
+    let Some(git) = git_with_shell(shell) else {
         return;
     };
     let dir = crate::test_util::scratch("trust-read");
     let root = winc_config::files::canonicalize(&dir).unwrap();
     let sh = |args: &[&str], stdin: &str| {
         use std::io::Write;
-        let mut child = Command::new("git")
-            .arg("-C")
-            .arg(&root)
+        let mut command = fixture_command(&root);
+        command
             .args(args)
             .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
+            .stdout(Stdio::piped());
+        let mut child = command.spawn().unwrap();
         child
             .stdin
             .take()
@@ -849,10 +835,8 @@ fn reading_runs_no_signature_or_textconv_program() {
         assert!(output.status.success(), "git {args:?}");
         String::from_utf8(output.stdout).unwrap().trim().to_owned()
     };
-    sh(&["init", "-q", "-b", "main"], "");
-    sh(&["config", "user.name", "t"], "");
-    sh(&["config", "user.email", "t@t"], "");
-    sh(&["config", "commit.gpgsign", "false"], "");
+    init_repo(&root);
+    set_identity(&root, "t", "t@t");
     std::fs::write(root.join(".gitattributes"), "*.t diff=x\n").unwrap();
     std::fs::write(root.join("a.t"), "hi\n").unwrap();
     sh(&["add", "."], "");
@@ -880,7 +864,7 @@ fn reading_runs_no_signature_or_textconv_program() {
         .unwrap();
     assert!(!marker.exists(), "读的命令运行了配置中的命令");
 
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = remove_repo(&dir);
 }
 
 /// 以 `-` 开头的远程名在推送时会被当作选项（`--receive-pack=…` 会运行命令），因此跳过
@@ -888,7 +872,7 @@ fn reading_runs_no_signature_or_textconv_program() {
 #[test]
 fn push_skips_remotes_that_look_like_options() {
     let shell = Shell::with_vars(std::env::vars_os().collect());
-    let Ok(git) = Git::find(&shell) else {
+    let Some(git) = git_with_shell(shell) else {
         return;
     };
     let dir = crate::test_util::scratch("push-remote");
@@ -904,10 +888,8 @@ fn push_skips_remotes_that_look_like_options() {
             .success();
         assert!(ok, "git {args:?}");
     };
-    sh(&["init", "-q", "-b", "main"]);
-    sh(&["config", "user.name", "t"]);
-    sh(&["config", "user.email", "t@t"]);
-    sh(&["config", "commit.gpgsign", "false"]);
+    init_repo(&root);
+    set_identity(&root, "t", "t@t");
     sh(&["commit", "-q", "--allow-empty", "-m", "a"]);
     let marker = root.join("ran");
     let remote = format!("--receive-pack=touch '{}';", marker.display());
@@ -917,7 +899,7 @@ fn push_skips_remotes_that_look_like_options() {
     assert!(git.push(&root, false).is_err());
     assert!(!marker.exists(), "远程的名字被当成了选项");
 
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = remove_repo(&dir);
 }
 
 /// 回归：环境中残留的仓库变量不改变命令作用的仓库。
@@ -937,7 +919,7 @@ fn inherited_repository_variables_do_not_redirect_git() {
         ("GIT_CONFIG_KEY_0".into(), "commit.gpgsign".into()),
         ("GIT_CONFIG_VALUE_0".into(), "false".into()),
     ]);
-    let Ok(git) = Git::find(&Shell::with_vars(vars)) else {
+    let Some(git) = git_with_shell(Shell::with_vars(vars)) else {
         return;
     };
     std::fs::create_dir_all(dir.join("src")).unwrap();
@@ -952,7 +934,7 @@ fn inherited_repository_variables_do_not_redirect_git() {
             .is_ok_and(|o| o.status.success());
         assert!(ok, "git {args:?}");
     };
-    sh(&["init", "-q", "-b", "main"]);
+    init_repo(&dir);
     std::fs::write(dir.join("src/main.rs"), "fn main() {}\n").unwrap();
     std::fs::write(dir.join("README.md"), "# x\n").unwrap();
     sh(&["add", "."]);
@@ -961,7 +943,7 @@ fn inherited_repository_variables_do_not_redirect_git() {
     let status = git.status(&dir, &Cancel::default()).unwrap();
     assert_eq!(status.entries, []);
     assert_eq!(status.head, Some(Head::Branch("main".into())));
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = remove_repo(&dir);
 }
 
 /// 回归：`WSLENV` 列出而未设置的变量进入发行版后取空字符串；启动前去掉这些变量，普通查询
@@ -978,7 +960,7 @@ fn unset_wsl_variables_do_not_select_an_empty_index() {
         command.args(args);
         git.run(&mut command, STATUS_TIMEOUT, &cancel).unwrap()
     };
-    sh(&["init", "-q", "-b", "main"]);
+    init_repo(&dir);
     std::fs::write(dir.join("a.rs"), "one\n").unwrap();
     sh(&["add", "."]);
     sh(&["commit", "-q", "-m", "first"]);
@@ -1009,7 +991,7 @@ fn unset_wsl_variables_do_not_select_an_empty_index() {
     command.args(["status", "--porcelain=v2", "-z"]);
     let stdout = git.run(&mut command, STATUS_TIMEOUT, &cancel).unwrap();
     assert!(parse_status(&stdout, &dir).unwrap().entries.is_empty());
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = remove_repo(&dir);
 }
 
 /// 回归：交给 `git` 的路径参数以 `/` 分隔。
@@ -1020,7 +1002,7 @@ fn unset_wsl_variables_do_not_select_an_empty_index() {
 fn pathspecs_separate_with_forward_slashes() {
     let root = Path::new("/repo");
     let paths = [root.join("src").join("main.rs"), root.join("README.md")];
-    let specs: Vec<OsString> = relative_all(root, &paths).collect();
+    let specs: Vec<OsString> = crate::git::pathspec::relative_all(root, &paths).collect();
     assert_eq!(specs, [":(literal)src/main.rs", ":(literal)README.md"]);
     assert_eq!(slash_path(root, &paths[0]).unwrap(), "src/main.rs");
 }
@@ -1042,7 +1024,7 @@ fn staging_records_edits_and_deletions_literally() {
             .is_ok_and(|o| o.status.success());
         assert!(ok, "git {args:?}");
     };
-    sh(&["init", "-q", "-b", "main"]);
+    init_repo(&dir);
     for name in ["app/[slug]/page.tsx", "app/s/page.tsx", "gone.txt"] {
         std::fs::create_dir_all(dir.join(name).parent().unwrap()).unwrap();
         std::fs::write(dir.join(name), "a\n").unwrap();
@@ -1067,7 +1049,7 @@ fn staging_records_edits_and_deletions_literally() {
     assert_eq!(staged("gone.txt"), Some(Change::Deleted));
     // `[slug]` 不作为通配符：按通配符规则会匹配的 `app/s/page.tsx` 不加入暂存区。
     assert_eq!(staged("app/s/page.tsx"), None);
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = remove_repo(&dir);
 }
 
 /// 回归：非 UTF-8 的文件名经有损转换后交给 `git`，会指向另一个（通常不存在的）文件。
@@ -1098,7 +1080,7 @@ fn undoing_a_commit_keeps_its_changes_staged() {
         let out = Command::new("git").arg("-C").arg(&root).args(args).output();
         String::from_utf8(out.unwrap().stdout).unwrap()
     };
-    sh(&["init", "-q", "-b", "main"]);
+    init_repo(&root);
     let a = root.join("a.rs");
     std::fs::write(&a, "one\n").unwrap();
     let only = std::slice::from_ref(&a);
@@ -1127,54 +1109,7 @@ fn undoing_a_commit_keeps_its_changes_staged() {
     git.undo_commit(&root, &first.oid).unwrap();
     assert_eq!(git.last_commit(&root), None);
     assert_eq!(sh(&["diff", "--cached", "--name-only"]), "a.rs\n");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn recent_branches_keep_the_latest_switch_of_each_branch() {
-    let output = "checkout: moving from main to feature/login\n\
-                  checkout: moving from dev to main\n\
-                  checkout: moving from main to dev\n\
-                  checkout: moving from dev to feature/login\n";
-    assert_eq!(
-        parse_recent_branches(output),
-        ["feature/login", "main", "dev"]
-    );
-}
-
-#[test]
-fn scanning_finds_nested_repositories_within_the_depth() {
-    let dir = crate::test_util::scratch("git-scan");
-    let mark = |path: &str| std::fs::create_dir_all(dir.join(path).join(".git")).unwrap();
-    mark("a");
-    mark("group/b");
-    mark("group/deep/c");
-    // 找到的仓库不再往里找；依赖目录、隐藏目录都跳过。
-    mark("a/inner");
-    mark("node_modules/pkg");
-    mark(".cache/d");
-
-    let names = |depth| -> Vec<PathBuf> {
-        scan_repositories(&dir, depth, &Cancel::default())
-            .into_iter()
-            .map(|path| path.strip_prefix(&dir).unwrap().to_path_buf())
-            .collect()
-    };
-    assert_eq!(names(1), [PathBuf::from("a")]);
-    assert_eq!(names(2), [PathBuf::from("a"), PathBuf::from("group/b")]);
-    assert_eq!(
-        names(3),
-        [
-            PathBuf::from("a"),
-            PathBuf::from("group/b"),
-            PathBuf::from("group/deep/c"),
-        ]
-    );
-
-    let cancelled = Cancel::default();
-    cancelled.cancel();
-    assert!(scan_repositories(&dir, 3, &cancelled).is_empty());
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = remove_repo(&dir);
 }
 
 /// 启动要求 HTTP 基本认证的本地服务：总是返回 401，并把收到的 `Authorization` 写入通道。
@@ -1214,7 +1149,7 @@ const ISOLATED_REMOTE: [&str; 4] = ["-c", "credential.helper=", "-c", "http.prox
 #[test]
 fn operations_ask_through_the_askpass_program_and_keep_their_output() {
     let shell = Shell::with_vars(std::env::vars_os().collect());
-    let Ok(git) = Git::find(&shell) else {
+    let Some(git) = git_with_shell(shell) else {
         return;
     };
     let dir = crate::test_util::scratch("askpass");
@@ -1267,7 +1202,7 @@ fn operations_ask_through_the_askpass_program_and_keep_their_output() {
     let status = winc_i18n::t!("git-output-exit-code", code = "128");
     assert!(output.contains(&status), "{output}");
     assert!(!output.contains("s3cret"), "{output}");
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = remove_repo(&dir);
 }
 
 #[test]
@@ -1290,85 +1225,13 @@ fn publishing_prefers_configured_targets_then_origin() {
     assert_eq!(publish_remote(&[], &[]), None);
 }
 
-/// 审阅拉取请求时添加的远程按名字排在 `origin` 之前；发布新分支时仍然推到 `origin`。
-#[test]
-fn publishing_a_branch_pushes_to_origin_before_other_remotes() {
-    let shell = Shell::with_vars(std::env::vars_os().collect());
-    let Ok(git) = Git::find(&shell) else {
-        return;
-    };
-    let dir = crate::test_util::scratch("publish-remote");
-    let root = winc_config::files::canonicalize(&dir).unwrap().join("work");
-    let sh = |cwd: &Path, args: &[&str]| {
-        let ok = Command::new("git")
-            .arg("-C")
-            .arg(cwd)
-            .args(args)
-            .output()
-            .unwrap()
-            .status
-            .success();
-        assert!(ok, "git {args:?}");
-    };
-    let base = root.parent().unwrap();
-    for bare in ["fork.git", "origin.git"] {
-        std::fs::create_dir_all(base.join(bare)).unwrap();
-        sh(&base.join(bare), &["init", "-q", "--bare"]);
-    }
-    std::fs::create_dir_all(&root).unwrap();
-    sh(&root, &["init", "-q", "-b", "main"]);
-    sh(&root, &["config", "user.name", "t"]);
-    sh(&root, &["config", "user.email", "t@t"]);
-    sh(&root, &["config", "commit.gpgsign", "false"]);
-    sh(&root, &["commit", "-q", "--allow-empty", "-m", "a"]);
-    let fork = base.join("fork.git");
-    let origin = base.join("origin.git");
-    sh(
-        &root,
-        &[
-            "remote",
-            "add",
-            "github-desktop-alice",
-            fork.to_str().unwrap(),
-        ],
-    );
-    sh(
-        &root,
-        &["remote", "add", "origin", origin.to_str().unwrap()],
-    );
-    sh(&root, &["switch", "-q", "-c", "feature"]);
-    assert!(git.untrusted(&root).is_none());
-
-    git.push(&root, false).unwrap();
-    let upstream = Command::new("git")
-        .arg("-C")
-        .arg(&root)
-        .args(["config", "branch.feature.remote"])
-        .output()
-        .unwrap();
-    assert_eq!(String::from_utf8_lossy(&upstream.stdout).trim(), "origin");
-    let pushed = |bare: &Path| {
-        Command::new("git")
-            .arg("-C")
-            .arg(bare)
-            .args(["rev-parse", "--verify", "--quiet", "refs/heads/feature"])
-            .status()
-            .unwrap()
-            .success()
-    };
-    assert!(pushed(&origin));
-    assert!(!pushed(&fork), "推到了按名字排在前面的远程");
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
 /// 远端主机上的仓库：`git` 在远端运行，输出中的路径换回该连接上的虚拟路径。
 #[cfg(unix)]
 #[test]
 fn a_repository_on_a_remote_host_is_read_through_its_connection() {
     use std::os::unix::ffi::OsStrExt;
 
-    let Ok(git) = Git::find(&Shell::with_vars(std::env::vars_os().collect())) else {
+    let Some(git) = git_with_shell(Shell::with_vars(std::env::vars_os().collect())) else {
         return;
     };
     let root = crate::test_util::scratch("git-remote");
@@ -1383,7 +1246,7 @@ fn a_repository_on_a_remote_host_is_read_through_its_connection() {
             .unwrap();
         assert!(out.status.success(), "git {args:?}");
     };
-    sh(&["init", "-q", "-b", "main"]);
+    init_repo(&root);
     std::fs::create_dir(root.join("src")).unwrap();
     std::fs::write(root.join("src/a.txt"), "one\n").unwrap();
     sh(&["add", "."]);
@@ -1428,7 +1291,7 @@ fn a_repository_on_a_remote_host_is_read_through_its_connection() {
     assert!(git.status(&far, &stopped).is_err());
     winc_backend::remote::disconnect(&target);
     assert!(git.status(&far, &cancel).is_err());
-    std::fs::remove_dir_all(&root).unwrap();
+    remove_repo(&root).unwrap();
 }
 
 #[test]
@@ -1467,11 +1330,32 @@ fn the_pull_mode_reads_the_branch_setting_first() {
             .success();
         assert!(ok, "git {args:?}");
     };
-    sh(&["init", "-q", "-b", "main"]);
+    init_repo(&dir);
     assert_eq!(git.pull_rebases(&dir), None);
     sh(&["config", "pull.rebase", "merges"]);
     assert_eq!(git.pull_rebases(&dir), Some(true));
     sh(&["config", "branch.main.rebase", "false"]);
     assert_eq!(git.pull_rebases(&dir), Some(false));
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = remove_repo(&dir);
+}
+
+/// 依赖 MSYS2 运行时的 `git` 的命令把 `noglob` 放在 `MSYS` 选项的最后；其他 `git` 的命令不改
+/// `MSYS`：它会传给 `git` 拉起的 `sh.exe`，改变变基时编辑器命令的引号解析。
+#[test]
+fn only_msys_git_commands_turn_off_argument_expansion() {
+    let Some(mut git) = real_git() else {
+        return;
+    };
+    let msys = |git: &Git| {
+        let command = git.command(Path::new("."));
+        let value = (command.get_envs())
+            .find(|(name, _)| name.eq_ignore_ascii_case("MSYS"))
+            .and_then(|(_, value)| value);
+        value.map(|value| value.to_string_lossy().into_owned())
+    };
+    git.msys = true;
+    assert!(msys(&git).is_some_and(|value| value.ends_with("noglob")));
+    git.msys = false;
+    let inherited = std::env::var_os("MSYS").map(|value| value.to_string_lossy().into_owned());
+    assert_eq!(msys(&git), inherited);
 }

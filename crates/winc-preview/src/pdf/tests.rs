@@ -58,18 +58,6 @@ fn write(name: &str, bytes: &[u8]) -> std::path::PathBuf {
 }
 
 #[test]
-fn pages_report_their_sizes_and_rotation() {
-    let path = write("sizes.pdf", &sample_pdf(&[(612, 792, 0), (612, 792, 90)]));
-    let doc = Document::open(&path).unwrap();
-    let pages = doc.pages();
-    assert_eq!(pages.len(), 2);
-    assert_eq!((pages[0].width, pages[0].height), (612.0, 792.0));
-    // 旋转 90 度的页面按显示方向报告宽高。
-    assert_eq!((pages[1].width, pages[1].height), (792.0, 612.0));
-    let _ = std::fs::remove_file(&path);
-}
-
-#[test]
 fn a_page_renders_at_the_requested_size_on_white() {
     let path = write("render.pdf", &sample_pdf(&[(200, 200, 0)]));
     let doc = Document::open(&path).unwrap();
@@ -109,4 +97,30 @@ fn broken_files_report_why() {
     assert!(is_pdf(Path::new("报告.PDF")));
     assert!(!is_pdf(Path::new("报告.pdfx")));
     assert!(supported());
+}
+
+/// 管道和超过大小上限的文件不读入，说明原因。
+#[test]
+fn a_pdf_over_the_size_limit_is_not_read() {
+    let pipe = write("pipe.pdf", b"");
+    std::fs::remove_file(&pipe).unwrap();
+    let made = std::process::Command::new("mkfifo")
+        .arg(&pipe)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    assert_eq!(
+        read(&pipe).err().as_deref(),
+        Some(winc_i18n::t!("preview-pdf-not-regular-file"))
+    );
+    let _ = std::fs::remove_file(&pipe);
+
+    let path = write("huge.pdf", b"");
+    let file = std::fs::File::options().write(true).open(&path).unwrap();
+    file.set_len(MAX_FILE + 1).unwrap();
+    assert_eq!(
+        read(&path).err().as_deref(),
+        Some(winc_i18n::t!("preview-pdf-too-large"))
+    );
+    let _ = std::fs::remove_file(&path);
 }

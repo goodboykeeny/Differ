@@ -5,6 +5,7 @@
 //! 换行风格、BOM）和检查外部修改。
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::io::{self, BufReader, Read, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -16,9 +17,10 @@ use ropey::Rope;
 use winc_core::edit::{EditKind, Transaction};
 use winc_core::selection::merge;
 use winc_core::text::{Aligned, CellLayout, ColumnWidths, Columns};
+use winc_core::transform::{JsonError, JsonLayout};
 use winc_core::{History, Indent, LineEnding, Lines, Selection, diff, indent, transform};
 use winc_i18n::t;
-use winc_syntax::{Highlighter, LineState};
+use winc_syntax::{Highlighter, Token};
 
 use crate::Command;
 use crate::diff_view::DiffView;
@@ -30,21 +32,30 @@ use crate::editing::scopes::{self, FoldRange, Scope, ScopeMemo};
 use crate::navigation::bookmarks::Bookmarks;
 use content::Content;
 use editorconfig::FileConfig;
+pub use edits::ByteEdit;
+use edits::EditLog;
+pub(crate) use edits::Measured;
 use encoding::{self as charset, Encoding, UTF8_BOM, utf16_text, utf16_unmarked};
 use large::LargeText;
 use winc_preview::image::Picture;
 use winc_preview::table::Table;
 
+mod brackets;
 pub(crate) mod content;
+pub(crate) mod diagnostics;
 pub(crate) mod disk;
 pub mod editorconfig;
+mod edits;
 pub mod encoding;
 mod indentation;
+pub(crate) mod lsp;
 mod parked;
 pub(crate) use parked::Parked;
 pub(crate) mod large;
 mod preview;
 pub(crate) mod progress;
+mod provisional;
+mod replaced;
 #[cfg(test)]
 mod tests;
 
@@ -128,6 +139,10 @@ pub struct TableView {
     pub card_scroll: f32,
     /// 当前格的卡片是否已按 Esc 收起；切换到另一格时重新显示。
     pub card_closed: bool,
+    /// 底部工作表标签栏的横向滚动位置（逻辑像素）。
+    pub bar_scroll: f32,
+    /// 当前工作表的标签是否已滚入标签栏的可见范围。
+    pub bar_revealed: bool,
 }
 
 impl TableView {
@@ -141,6 +156,8 @@ impl TableView {
             selection: ((0, 0), (0, 0)),
             card_scroll: 0.0,
             card_closed: false,
+            bar_scroll: 0.0,
+            bar_revealed: false,
         })
     }
 
@@ -173,11 +190,29 @@ pub enum PreviewKind {
     Markdown,
     /// csv、tsv：预览为表格（`Document::table`）。
     Table,
+    /// LaTeX：预览只读。
+    Latex,
+    /// Mermaid：整个文件按一张图排版，预览只读。
+    Mermaid,
 }
 
 impl PreviewKind {
     /// 全部种类。
-    pub const ALL: [PreviewKind; 3] = [PreviewKind::Svg, PreviewKind::Markdown, PreviewKind::Table];
+    pub const ALL: [PreviewKind; 5] = [
+        PreviewKind::Svg,
+        PreviewKind::Markdown,
+        PreviewKind::Table,
+        PreviewKind::Latex,
+        PreviewKind::Mermaid,
+    ];
+
+    /// 是否按 Markdown 预览排版（Markdown，以及转换成 Markdown 的 LaTeX、Mermaid）。
+    pub fn typeset(self) -> bool {
+        matches!(
+            self,
+            PreviewKind::Markdown | PreviewKind::Latex | PreviewKind::Mermaid
+        )
+    }
 
     /// 返回语言 `language` 的文本可以预览成哪一种；不能预览的语言返回 `None`。
     pub fn of(language: &winc_syntax::Language) -> Option<PreviewKind> {
@@ -185,6 +220,8 @@ impl PreviewKind {
             "svg" => Some(PreviewKind::Svg),
             "markdown" => Some(PreviewKind::Markdown),
             "csv" | "tsv" => Some(PreviewKind::Table),
+            "latex" => Some(PreviewKind::Latex),
+            "mermaid" => Some(PreviewKind::Mermaid),
             _ => None,
         }
     }
@@ -383,22 +420,14 @@ fn changed_lines(old: &ropey::Rope, new: &ropey::Rope) -> (usize, usize, usize) 
     (head, old_n - tail, new_n - tail)
 }
 
-/// 改动日志保留的最近改动条数（条，64），供 `Document::unchanged_lines_since` 向前追溯。
-///
-/// 一次连续输入与随后的滚动查询通常只涉及几十次改动，64 条足以覆盖；记录更多只会增加内存开销。
-const EDIT_LOG: usize = 64;
+pub(crate) use winc_search::OPEN_LIMIT;
+pub use winc_search::{LARGE_FILE, looks_binary};
 
-/// 可打开的文件大小上限（字节，4 GiB）。
-///
-/// 超过该大小的文件不打开。上限取自调参：`rope` 把全文放在内存中并额外维护树的节点，内存占用
-/// 随文件大小线性增长，超过该值后占用达到可用内存的量级。该上限同时约束打开文件与全局搜索的扫描，
-/// 按需读取的方式见 [`LARGE_FILE`]。
-pub(crate) const OPEN_LIMIT: u64 = 4 << 30;
-/// 大文件的大小下限（字节，16 MiB）。
-///
-/// 超过该大小的文件按大文件打开：原文留在磁盘上按需读取，内存里只记录改动。下限取自调参：按大文件
-/// 打开后每次滚动都要读磁盘，只有当整个文件读入内存的占用和耗时不可忽略时，这一代价才值得承担。
-pub const LARGE_FILE: u64 = 16 << 20;
+/// 本机上的文件 `path` 是否超过 [`LARGE_FILE`]、按大文件打开；远端的文件不查询，返回 `false`。
+pub fn opens_as_large(path: &Path) -> bool {
+    !winc_backend::is_remote(path)
+        && winc_backend::fs::metadata(path).is_ok_and(|m| m.len > LARGE_FILE)
+}
 /// 一次复制的最大字节数（字节，64 MiB）。
 ///
 /// 大文件全选后复制会把整个文件读进内存，因此需要限制。
@@ -412,32 +441,27 @@ const SHEBANG_CHARS: usize = 256;
 ///
 /// 删除的内容要保存在撤销记录里，选区过大会使内存占用随之增长。
 pub const EDIT_LIMIT: u64 = 16 << 20;
-/// 大文件高亮的回看行数（行，256）。
-///
-/// 高亮状态从可见区域上方 256 行处开始推算，推算的代价因此与文件长度无关；高亮状态的传播不能
-/// 跨过这一距离，起始位置以上 256 行内没有未闭合的块注释或字符串时结果才与从头推算相同。
-const HIGHLIGHT_LOOKBACK: usize = 256;
-
-/// 粘滞滚动每帧最多向后推算的高亮行数（行，4000）。
-///
-/// 与编辑区绘制时的每帧预算取同一个值：推算不完时本次结果不缓存，下一帧重新计算。该值取自调参，
-/// 上限越大，跳到文件靠后位置时粘滞块能更早算出，单帧耗时也随之增长。
-pub(crate) const STICKY_HIGHLIGHT_BUDGET: usize = 4_000;
-/// 二进制检测读取的文件前缀长度（字节，8 KiB）。
-///
-/// 这段前缀中出现 NUL 即视为二进制文件；带 UTF-16 BOM 的文件除外。
-pub(crate) const BINARY_SNIFF: usize = 8 << 10;
-
-// 打开文件和全局搜索（project_search.rs）使用同一套判断：是否为二进制、如何去掉 BOM、
-// 非 UTF-8 时如何解码。两处判断一致，搜索结果的匹配位置才与打开后的文本和行号对应。
-
-/// 是否为二进制文件：开头 `BINARY_SNIFF` 字节内含 NUL。
-///
-/// UTF-16 文件含大量 NUL，因此是 UTF-16 的文字（带 BOM，或认得出的不带 BOM 的）时不算
-/// 二进制。`bytes` 应从文件开头起，超出 `BINARY_SNIFF` 的部分不检查。
-pub fn looks_binary(bytes: &[u8]) -> bool {
-    !utf16_text(bytes) && memchr::memchr(0, &bytes[..bytes.len().min(BINARY_SNIFF)]).is_some()
+/// 分析文档中指定的行，供搜索结果和文件预览显示。
+pub fn line_highlight_tokens(
+    text: &ropey::Rope,
+    language: &'static winc_syntax::Language,
+    lines: &[usize],
+) -> Vec<Vec<Token>> {
+    let mut highlighter = Highlighter::new(language);
+    if let Some(&last) = lines.last() {
+        highlighter.prepare_exact_range(text, 0..last.saturating_add(1));
+    }
+    lines
+        .iter()
+        .map(|&line| {
+            let mut tokens = Vec::new();
+            highlighter.tokens(text, line, &mut tokens);
+            tokens
+        })
+        .collect()
 }
+
+pub(crate) use winc_search::BINARY_SNIFF;
 
 /// 一个打开的文档：文本、选区、撤销历史、高亮状态，以及对应的磁盘文件。
 ///
@@ -448,6 +472,9 @@ pub struct Document {
     pub id: DocumentId,
     /// 对应的磁盘文件；未命名文档和输出标签没有路径。
     pub path: Option<PathBuf>,
+    /// 打开此标签时选用的、与文档路径写法不同的路径（例如指向该文件的符号链接），供文件树定位；
+    /// 与文档路径相同时为 `None`。可能已经失效，使用前核对它仍指向该文档。
+    pub opened_path: Option<PathBuf>,
     /// 当前选区；`anchor` 与 `head` 相同时表示光标。
     ///
     /// 有多个光标时是其中的主选区，其余的见 `Document::extra`。
@@ -456,8 +483,12 @@ pub struct Document {
     pub goal_cell: Option<usize>,
     /// 撤销与重做栈，同时记录内容是否已保存。
     pub history: History,
+    /// 撤销历史中各个整体替换的版本号和为它保存的文本（见 `replaced` 模块）。
+    replaced: Vec<(u64, Content)>,
     /// 逐行的词法高亮状态。
     pub highlighter: Highlighter,
+    /// 括号对解析结果。只在需要绘制括号对引导线时构建（见 [`Document::update_brackets`]）。
+    brackets: Option<Box<winc_syntax::Brackets>>,
     /// 文件的换行风格；新插入的换行使用同一风格。
     pub line_ending: LineEnding,
     /// 文件的编码；保存时按它写回。
@@ -496,6 +527,8 @@ pub struct Document {
     pub log: Option<Box<crate::git::log::LogView>>,
     /// 编辑区按十六进制显示文件的字节，而不是文本；只读，文本为空。
     pub hex: Option<Box<crate::hex::HexView>>,
+    /// 编辑区显示终端而不是文本；会话由界面层管理，没有对应的文件。
+    pub terminal: bool,
     /// 切换到预览之前的 `readonly`：SVG 的预览期间强制只读，切回源代码时恢复该值。
     readonly_before_preview: bool,
     /// 分栏预览（`PreviewMode::Split`）：文本仍然显示，右侧的预览由界面管理。
@@ -506,10 +539,21 @@ pub struct Document {
     rendered: bool,
     /// 不对应文件的只读标签（格式化工具的输出、安装说明）的标题。
     pub title: Option<String>,
+    /// 未命名文档在标签上显示的名字（见 [`Document::make_untitled`]）；为 `None` 时显示
+    /// `untitled`。有路径时不使用。
+    pub untitled_name: Option<String>,
+    /// 未命名文档的初始文本是否为空。
+    empty_origin: bool,
     /// 阅读标签的内容：编辑区显示排版后的 Markdown，没有可切换的源代码，文本为空。
     pub reading: Option<Reading>,
     /// 文本每变化一次加 1，搜索结果等缓存据此判断是否失效。
     pub revision: u64,
+    /// 接入语言服务器时的待同步改动、诊断与内联提示。未接入时为 `None`。
+    pub(crate) lsp: Option<Box<lsp::Attached>>,
+    /// 运行命令得到的诊断，与语言服务器的状态分开保存。没有时为 `None`。
+    pub(crate) run: Option<Box<diagnostics::RunDiagnostics>>,
+    /// 内联提示每变化一次加 1：提示改变行宽而不改变文本，按版本号缓存的行宽据此一并失效。
+    inlay_epoch: u64,
     /// 滚动位置的首行（行，从 0 起，可以是小数，用于平滑滚动）。
     pub scroll_line: f64,
     /// 横向滚动的偏移（像素）。
@@ -528,6 +572,10 @@ pub struct Document {
     pub(crate) marks: Marks,
     /// 其他窗格里这个文档的视图状态；文本变化时随之移动。
     pub(crate) parked: Parked,
+    /// CSV、TSV 是否按列对齐显示（见 [`Editor::set_align_columns`](crate::Editor)）。
+    align_columns: bool,
+    /// 表格的分隔符（[`Document::delimiter`]），按（版本、语言）缓存。
+    delimiter_memo: Cell<Option<(u64, &'static str, Option<char>)>>,
     /// CSV、TSV 按列对齐时每一列的起始位置，按（版本、Tab 宽度）缓存。
     columns: Option<ColumnsCache>,
     /// 上一次测量列宽时的文字和各列宽度；文字变化时只重新测量改动的行。
@@ -544,9 +592,8 @@ pub struct Document {
     pub(crate) windows: Mutex<Vec<(WindowKey, Arc<LineWindow>)>>,
     /// 显示整行的行及其列索引，见 [`Document::shows_whole_line`]。
     pub(crate) whole: WholeLines,
-    /// 最近的若干次改动：（改动后的版本号，第一处改动所在的行），供
-    /// `Document::unchanged_lines_since` 判断哪些行没有变。
-    edits: std::collections::VecDeque<(u64, usize)>,
+    /// 最近的若干次改动，见 [`Document::unchanged_lines_since`]、[`Document::byte_edit_since`]。
+    edits: EditLog,
     /// 文档的文本：`rope`，或按需读取磁盘的大文件。
     pub(crate) text: Content,
     /// 最近一次读写时磁盘文件的修改时间。
@@ -564,9 +611,16 @@ pub struct Document {
     pending_as_text: bool,
     /// 尚未读取的文档读取时是否打开成十六进制视图。
     pending_hex: bool,
+    /// 尚未读取的文档读取时文件不存在是否成为新文件（见 `Document::new_file`）。
+    pending_new: bool,
     /// 用户通过「通过编码重新打开」选的编码：之后从磁盘重新读取时按它解码，不再识别编码，也不
     /// 再判断是否二进制。
     chosen: Option<Encoding>,
+    /// 语言是否经 [`Document::choose_language`] 指定，而不是按文件名识别：为真时现场和备份记下
+    /// 该语言，下次启动时恢复。
+    language_chosen: bool,
+    /// 按 Unicode 转义读入时各行原来的写法：保存时未修改的行按它写回。
+    escape_origin: Option<std::sync::Arc<charset::EscapeOrigin>>,
 }
 
 /// 从磁盘读出的内容。
@@ -580,6 +634,8 @@ struct Loaded {
     mtime: Option<Stamp>,
     /// 读取时文件的大小（字节）。
     len: u64,
+    /// 按 Unicode 转义读入时各行原来的写法，见 [`charset::EscapeOrigin`]。
+    origin: Option<std::sync::Arc<charset::EscapeOrigin>>,
 }
 
 impl Document {
@@ -598,10 +654,13 @@ impl Document {
         Self {
             id,
             path: None,
+            opened_path: None,
             selection: Selection::default(),
             goal_cell: None,
             history: History::default(),
+            replaced: Vec::new(),
             highlighter: Highlighter::new(winc_syntax::detect("")),
+            brackets: None,
             line_ending: LineEnding::default(),
             encoding: Encoding::Utf8,
             detected_indent: None,
@@ -617,12 +676,18 @@ impl Document {
             diff: None,
             log: None,
             hex: None,
+            terminal: false,
             readonly_before_preview: false,
             split: false,
             rendered: false,
             title: None,
+            untitled_name: None,
+            empty_origin: text.rope().is_some_and(|rope| rope.len_chars() == 0),
             reading: None,
             revision: 0,
+            lsp: None,
+            run: None,
+            inlay_epoch: 0,
             scroll_line: 0.0,
             scroll_x: 0.0,
             extra: Default::default(),
@@ -632,6 +697,8 @@ impl Document {
             bookmarks: Bookmarks::default(),
             marks: Marks::default(),
             parked: Parked::default(),
+            align_columns: true,
+            delimiter_memo: Cell::new(None),
             columns: None,
             column_widths: None,
             fold_cache: None,
@@ -640,7 +707,7 @@ impl Document {
             wrap_pending: None,
             windows: Mutex::new(Vec::new()),
             whole: WholeLines::default(),
-            edits: std::collections::VecDeque::new(),
+            edits: EditLog::default(),
             text,
             disk_mtime: None,
             disk_len: 0,
@@ -648,7 +715,10 @@ impl Document {
             pending: false,
             pending_as_text: false,
             pending_hex: false,
+            pending_new: false,
             chosen: None,
+            language_chosen: false,
+            escape_origin: None,
         }
     }
 
@@ -672,11 +742,29 @@ impl Document {
         Self::open_with(id, path, true)
     }
 
+    /// 读取搜索预览的文字，只建立内容和着色缓存。
+    ///
+    /// # Errors
+    ///
+    /// 文件无法读取、超出大小限制或为二进制文件时返回错误。
+    pub fn read_search_preview(path: &Path) -> Result<Self, OpenError> {
+        let text = load(path, false)?.text;
+        let first = text.line_prefix(0, SHEBANG_CHARS * 4);
+        let first: String = first.slice().chars().take(SHEBANG_CHARS).collect();
+        let name = crate::display_name(path);
+        let language = winc_syntax::detect_with_first_line(&name, &first);
+        let mut preview = Self::empty(DocumentId(0));
+        preview.text = text;
+        preview.highlighter = Highlighter::new(language);
+        Ok(preview)
+    }
+
     fn open_with(id: DocumentId, path: PathBuf, allow_binary: bool) -> Result<Self, OpenError> {
         let loaded = load(&path, allow_binary)?;
         let mut document = Document::empty(id);
-        document.set_path(path);
+        document.editorconfig = editorconfig::lookup(&path);
         document.set_content(loaded);
+        document.set_file_path(path);
         Ok(document)
     }
 
@@ -686,6 +774,30 @@ impl Document {
         document.title = Some(title.to_owned());
         document.readonly = true;
         document
+    }
+
+    /// 把输出标签转为可编辑的未命名文档，标签上仍显示原来的标题。
+    ///
+    /// 当前内容作为保存基线：不修改时关闭不询问是否保存。不是输出标签时不做处理。
+    pub fn make_untitled(&mut self) {
+        if self.reading.is_some() || self.diff.is_some() || self.log.is_some() || self.terminal {
+            return;
+        }
+        if let Some(title) = self.title.take() {
+            self.untitled_name = Some(title);
+            self.empty_origin = self.text.end_pos() == 0;
+            self.readonly = false;
+        }
+    }
+
+    /// 把 [`Document::make_untitled`] 转出的未命名文档恢复为只读的输出标签。
+    pub fn make_output(&mut self) {
+        if self.path.is_none()
+            && let Some(name) = self.untitled_name.take()
+        {
+            self.title = Some(name);
+            self.readonly = true;
+        }
     }
 
     /// 创建只读、不对应文件的阅读标签，标签上显示 `title`，内容为 `reading`。
@@ -724,6 +836,15 @@ impl Document {
         document.title = Some(title.to_owned());
         document.readonly = true;
         document.log = Some(Box::new(view));
+        document
+    }
+
+    /// 创建终端标签，标题为 `title`；没有文本和文件，会话由界面层管理。
+    pub fn terminal(id: DocumentId, title: &str) -> Self {
+        let mut document = Self::empty(id);
+        document.title = Some(title.to_owned());
+        document.readonly = true;
+        document.terminal = true;
         document
     }
 
@@ -785,7 +906,7 @@ impl Document {
     }
 
     /// 把第 `line` 行的行内列 `col`（字符偏移，从 0 起）换算为显示列；
-    /// 按列对齐的 CSV 返回对齐后的位置。
+    /// 按列对齐的 CSV 返回对齐后的位置，有内联提示的行计入该列之前的提示宽度。
     ///
     /// # Panics
     ///
@@ -810,13 +931,15 @@ impl Document {
             return cells;
         }
         let content = self.text.line_content(line);
+        let gaps = self.inlay_gaps(line);
         match columns {
             Some(columns) => Aligned { columns, tab_width }.col_to_cell(content.slice(), col),
-            None => winc_core::text::col_to_cell(content.slice(), col, tab_width),
+            None => winc_core::text::col_to_cell_gapped(content.slice(), col, tab_width, gaps),
         }
     }
 
-    /// 把第 `line` 行的显示列 `cell` 换算为行内列；按列对齐的 CSV 按列起点查找，其余按 Tab 宽度。
+    /// 把第 `line` 行的显示列 `cell` 换算为行内列；按列对齐的 CSV 按列起点查找，其余按 Tab 宽度，
+    /// 落在内联提示上时取提示之后字符的列。
     ///
     /// # Panics
     ///
@@ -840,9 +963,10 @@ impl Document {
             return col;
         }
         let content = self.text.line_content(line);
+        let gaps = self.inlay_gaps(line);
         match columns {
             Some(columns) => Aligned { columns, tab_width }.cell_to_col(content.slice(), cell),
-            None => winc_core::text::cell_to_col(content.slice(), cell, tab_width),
+            None => winc_core::text::cell_to_col_gapped(content.slice(), cell, tab_width, gaps),
         }
     }
 
@@ -854,9 +978,38 @@ impl Document {
         Some(Columns::measure(separator, rope.chunks(), tab_width))
     }
 
-    /// 按列对齐时的分隔符；不是表格、是大文件或超过 `ALIGN_MAX` 时为 `None`。
+    /// 按列对齐时的分隔符（[`Document::delimiter`]）；关闭了按列对齐、不是表格、是大文件或超过
+    /// `ALIGN_MAX` 时为 `None`。
     fn column_separator(&self) -> Option<char> {
-        let separator = match self.highlighter.language().id {
+        let Content::Rope(rope) = &self.text else {
+            return None;
+        };
+        if !self.align_columns || rope.len_bytes() > ALIGN_MAX {
+            return None;
+        }
+        self.delimiter()
+    }
+
+    /// 返回表格（CSV、TSV）分列的字符：TSV 为制表符，CSV 为逗号，第一行中分号多于逗号时为分号。
+    /// 不是表格或是大文件时返回 `None`。
+    ///
+    /// 按列着色和按列对齐都按该字符分列。绘制时每一行都要查询，结果按（版本、语言）缓存。
+    pub fn delimiter(&self) -> Option<char> {
+        let language = self.highlighter.language().id;
+        if let Some((revision, id, delimiter)) = self.delimiter_memo.get()
+            && revision == self.revision
+            && id == language
+        {
+            return delimiter;
+        }
+        let delimiter = self.find_delimiter(language);
+        (self.delimiter_memo).set(Some((self.revision, language, delimiter)));
+        delimiter
+    }
+
+    /// 按语言 `language` 和第一行的内容确定表格的分隔符，规则见 [`Document::delimiter`]。
+    fn find_delimiter(&self, language: &str) -> Option<char> {
+        let separator = match language {
             "csv" => ',',
             "tsv" => '\t',
             _ => return None,
@@ -864,18 +1017,27 @@ impl Document {
         let Content::Rope(rope) = &self.text else {
             return None;
         };
-        if rope.len_bytes() > ALIGN_MAX {
-            return None;
-        }
-        // 第一行中分号多于逗号时，CSV 按分号分列。
         let first = rope.line(0);
         let count = |c: char| first.chars().filter(|&x| x == c).count();
-        let separator = if separator == ',' && count(';') > count(',') {
+        Some(if separator == ',' && count(';') > count(',') {
             ';'
         } else {
             separator
-        };
-        Some(separator)
+        })
+    }
+
+    /// CSV、TSV 是否按列对齐显示（见 [`Document::set_align_columns`]）。
+    pub(crate) fn aligns_columns(&self) -> bool {
+        self.align_columns
+    }
+
+    /// 设置 CSV、TSV 是否按列对齐显示；关闭时按原文排布，仍按列着色，可以自动换行。
+    pub(crate) fn set_align_columns(&mut self, align: bool) {
+        if self.align_columns != align {
+            self.align_columns = align;
+            self.columns = None;
+            self.column_widths = None;
+        }
     }
 
     /// 创建对应文件已不在磁盘上的文档：内容为空，未保存的内容只能从备份恢复
@@ -902,7 +1064,7 @@ impl Document {
         rope.insert(end, text);
         self.highlighter.invalidate_from(line);
         self.revision += 1;
-        self.note_edit(line);
+        self.note_edit(line, end);
         self.appended(line);
     }
 
@@ -997,6 +1159,7 @@ impl Document {
         // 作用于整个文件的命令需要读取并改写整个文件，大文件不支持。
         let whole_file = match command {
             Command::TrimTrailingWhitespace => true,
+            &Command::UnescapeUnicode { whole } | &Command::EscapeUnicode { whole } => whole,
             Command::SortLines { .. } => {
                 winc_core::transform::sorts_whole_file(&self.text, self.selection)
             }
@@ -1009,65 +1172,52 @@ impl Document {
         if matches!(command, Command::Undo | Command::Redo) {
             return None;
         }
-        // 多光标时每个选区都会被改写，被删除的文字都要记入撤销历史，按全部选区的总和计算。
-        // 光标（空选区）不占字节，不必逐个计算。
-        let mut total = 0;
-        for selection in self.all_selections().filter(|s| !s.is_empty()) {
-            total += self.text.byte_len(selection.from(), selection.to());
-            if total > EDIT_LIMIT {
-                return Some(t!("editor-selection-too-large-to-edit"));
-            }
-        }
-        None
+        self.oversized_blocked(command)
     }
 
-    /// 返回第 `line` 行（从 0 起）开头的高亮状态。
-    ///
-    /// 普通文档从头推算并缓存，每次最多向后推算 `budget` 行；尚未推算到 `line` 时返回 `None`。
-    ///
-    /// 大文件不从头推算，只从 `line` 上方 `HIGHLIGHT_LOOKBACK` 行处开始推算，因此跳到文件末尾时
-    /// 无需扫描全文；推算出的一段状态保留下来，滚动时继续使用
-    /// （见 [`winc_syntax::Highlighter::state_near`]）。
-    pub fn highlight_state(&mut self, line: usize, budget: usize) -> Option<LineState> {
-        match &self.text {
-            Content::Rope(rope) => self.highlighter.state_at(rope, line, budget),
-            Content::Large(large) => Some(self.highlighter.state_near(
-                &**large,
-                line,
-                HIGHLIGHT_LOOKBACK,
-            )),
-        }
+    /// 返回按 `layout` 美化或压缩 JSON（[`Command::ReformatJson`]）时第一个无法转换的选区的原因，
+    /// 先看主选区；都能转换时返回 `None`。
+    pub fn json_problem(&self, layout: JsonLayout) -> Option<JsonError> {
+        let (unit, line_ending) = (self.indent().unit(), self.line_ending.as_str());
+        let whole = self.json_whole_file();
+        self.all_selections().find_map(|selection| {
+            transform::reformat_json(&self.text, selection, layout, unit, line_ending, whole).err()
+        })
     }
 
-    /// 返回第 `line` 行（从 0 起）开头的近似高亮状态：从上方 `HIGHLIGHT_LOOKBACK` 行处推算。
+    /// 没有选区时美化、压缩 JSON 是否检查整个文件。
     ///
-    /// 供 [`Self::highlight_state`] 尚未推算到时绘制使用，远距离跳转后不先按普通文本着色；跨度
-    /// 超过回看行数的块注释和多行字符串仍可能着色错误，直到精确的状态推算完成。
-    pub fn approx_highlight_state(&mut self, line: usize) -> LineState {
-        match &self.text {
-            Content::Rope(rope) => self.highlighter.state_near(rope, line, HIGHLIGHT_LOOKBACK),
-            Content::Large(large) => {
-                self.highlighter
-                    .state_near(&**large, line, HIGHLIGHT_LOOKBACK)
-            }
-        }
+    /// 大文件和超过 [`EDIT_LIMIT`] 的文件不检查，只看光标所在的行。
+    pub(crate) fn json_whole_file(&self) -> bool {
+        !self.is_large() && self.text.byte_len(0, self.text.end_pos()) <= EDIT_LIMIT
     }
 
-    /// 返回已推算出的第 `line` 行（从 0 起）开头的高亮状态，不触发新的推算；尚未推算到时返回
-    /// `None`。
-    ///
-    /// 供只需近似着色的调用方（缩略图）使用：大文件只保留一段推算结果，另行推算会使该段
-    /// 在编辑区与缩略图之间反复重建。
-    pub fn known_highlight_state(&self, line: usize) -> Option<LineState> {
-        self.highlighter.known_state(line)
+    /// 将词法分析推进到第 `line` 行。运行时语言仍在编译、高亮暂不可用时返回 `false`。
+    pub fn prepare_highlight(&mut self, line: usize) -> bool {
+        self.highlighter.prepare(&self.text, line)
+    }
+
+    /// 分析绘制范围内可以从文档开头精确推算的行，返回值同 [`Self::prepare_highlight`]。
+    pub fn prepare_highlight_range(&mut self, range: Range<usize>) -> bool {
+        self.highlighter.prepare_exact_range(&self.text, range)
+    }
+
+    /// 按需分析第 `line` 行，将行内着色范围写入 `out`。
+    pub fn highlight_tokens(&mut self, line: usize, out: &mut Vec<Token>) {
+        self.highlighter.tokens(&self.text, line, out);
+    }
+
+    /// 将已分析的行内着色范围写入 `out`，尚未分析时返回 `false`。
+    pub fn known_highlight_tokens(&self, line: usize, out: &mut Vec<Token>) -> bool {
+        self.highlighter.known_tokens(line, out)
     }
 
     /// 返回编辑区显示 `rows` 各行时固定在顶部的块（粘滞滚动，从外层到内层，最多 `max` 个），
     /// 以及高亮是否已推算到位。
     ///
     /// `rows` 是编辑区从上到下显示的行号（从 0 起）；`partial` 表示滚动停在某一行的中间。
-    /// 第二个返回值为 `false` 时，高亮尚未推算到需要的位置，字符串中的行可能被当作代码，
-    /// 需要在下一帧重新计算。
+    /// 第二个返回值为 `false` 时，高亮尚不可用（例如运行时语言仍在编译），字符串中的行可能被当作
+    /// 代码，需要在下一帧重新计算。
     pub fn sticky_scopes(
         &mut self,
         rows: &[usize],
@@ -1076,12 +1226,10 @@ impl Document {
         tab_width: usize,
     ) -> (Vec<Scope>, bool) {
         // 判断块是否在字符串中，需要 `rows` 及其下方 `SCAN_DOWN` 行（查找块末尾的范围）的高亮状态，
-        // 因此先把高亮推算到那里；编辑区绘制时只推算到第一行。预算内推算不完时
-        // （例如刚跳到长文件靠后的位置）`settled` 为 `false`，下一帧重新计算。
+        // 因此先把高亮推算到那里；编辑区绘制时只推算到第一行。高亮尚不可用时 `settled` 为
+        // `false`，下一帧重新计算。
         let last = rows.last().copied().unwrap_or(0) + scopes::SCAN_DOWN;
-        let settled = self
-            .highlight_state(last, STICKY_HIGHLIGHT_BUDGET)
-            .is_some();
+        let settled = self.prepare_highlight(last);
         let language = self.highlighter.language();
         let (text, highlighter) = (&self.text, &mut self.highlighter);
         let mut quoted = |line| starts_quoted(highlighter, text, line);
@@ -1125,20 +1273,20 @@ impl Document {
         // `#!` 行通常很短，只取开头 `SHEBANG_CHARS` 个字符，超长的首行无需整行复制。
         let first_line: String = self
             .text
-            .line_content(0)
+            .line_prefix(0, SHEBANG_CHARS * 4)
             .slice()
             .chars()
             .take(SHEBANG_CHARS)
             .collect();
         self.choose_language(winc_syntax::detect_with_first_line(file_name, &first_line));
+        self.language_chosen = false;
     }
 
     /// 改用状态栏中选择的语言 `language`：重建高亮状态，并使按内容缓存的结果失效，见
     /// [`Document::set_language`]。
-    ///
-    /// 文件重命名或另存为之后按新文件名重新识别。
-    /// 预览或分栏中的文档换成预览方式不同的语言时先回到源代码。
+    /// 换用预览方式不同的语言时回到源代码。
     pub fn choose_language(&mut self, language: &'static winc_syntax::Language) {
+        self.language_chosen = true;
         if self.preview_mode() != PreviewMode::Source
             && PreviewKind::of(language) != self.preview_kind()
         {
@@ -1149,27 +1297,48 @@ impl Document {
         // 扩展名（`a.txt` → `a.csv`）时文本不变，因此递增 `revision` 使缓存失效。
         self.revision += 1;
         self.columns = None;
+        self.follow_unicode_escapes();
     }
 
-    /// 标签上显示的名字：输出标签用 `title`，否则用文件名，没有文件名时是 `untitled`。
+    /// 为文档选择窗口注册的词法定义。
+    pub fn choose_runtime_language(&mut self, registry: &winc_syntax::LanguageRegistry, id: &str) {
+        let highlighter = registry.highlighter(id);
+        self.choose_language(highlighter.language());
+        self.highlighter = highlighter;
+    }
+
+    /// 返回经 [`Document::choose_language`] 指定的语言；语言按文件名识别时返回 `None`。
+    pub fn chosen_language(&self) -> Option<&'static winc_syntax::Language> {
+        self.language_chosen.then(|| self.highlighter.language())
+    }
+
+    /// 标签上显示的名字：输出标签用 `title`，否则用文件名；未命名文档用 `untitled_name`，没有
+    /// 时是 `untitled`。
     pub fn name(&self) -> Cow<'_, str> {
         if let Some(title) = &self.title {
             return Cow::Borrowed(title);
         }
-        self.path
-            .as_deref()
-            .and_then(Path::file_name)
-            .map_or(Cow::Borrowed("untitled"), |n| n.to_string_lossy())
+        if let Some(name) = self.path.as_deref().and_then(Path::file_name) {
+            return name.to_string_lossy();
+        }
+        Cow::Borrowed(self.untitled_name.as_deref().unwrap_or("untitled"))
     }
 
     /// 是否有未保存的修改。
     pub fn is_dirty(&self) -> bool {
         self.history.is_dirty()
+            && !(self.path.is_none() && self.empty_origin && self.text.end_pos() == 0)
     }
 
     /// 最近一次读写时磁盘文件的修改时间。
     pub fn disk_mtime(&self) -> Option<Stamp> {
         self.disk_mtime
+    }
+
+    /// 最近一次读写时磁盘文件的修改时间和长度（字节）。文件每被读写一次都可能改变，按磁盘上的
+    /// 内容算出的结果（例如与已保存版本的改动）据此判断是否过时。
+    pub fn disk_stamp(&self) -> (Option<Stamp>, u64) {
+        (self.disk_mtime, self.disk_len)
     }
 
     /// 恢复备份中上次未保存的内容，返回备份写入后磁盘文件是否被外部修改；无法恢复时返回 `None`。
@@ -1211,9 +1380,24 @@ impl Document {
     ///
     /// 只读文档忽略。
     pub fn apply(&mut self, transaction: Transaction) {
+        self.apply_as(transaction, false);
+    }
+
+    /// 应用一个事务，并入撤销栈顶的撤销单元（见 `History::amend`）。
+    ///
+    /// 只读文档忽略。
+    pub fn amend(&mut self, transaction: Transaction) {
+        self.apply_as(transaction, true);
+    }
+
+    /// [`Document::apply`] 与 [`Document::amend`] 的实现。
+    fn apply_as(&mut self, transaction: Transaction, amend: bool) {
         if self.readonly || self.locked || self.all_locked {
             return;
         }
+        let transaction = self.leave_provisional_for(transaction);
+
+        let measured = self.measure_change(&transaction.changes, false);
 
         transaction.apply(&mut Tracked {
             text: &mut self.text,
@@ -1222,45 +1406,25 @@ impl Document {
             whole: &mut self.whole,
             marks: &mut self.marks,
             parked: &mut self.parked,
+            lsp: &mut self.lsp,
+            run: &mut self.run,
         });
         self.selection = transaction.after.clamped(self.text.end_pos());
         let extra = transaction.extra_after.clone();
 
         if !transaction.changes.is_empty() {
             let first = transaction.first_offset();
-            self.history.push(transaction);
-            self.after_change(first);
+            if amend {
+                self.history.amend(transaction);
+            } else {
+                self.history.push(transaction);
+            }
+            self.forget_replaced();
+            self.changed(first, measured);
         }
         // 事务不含其余选区时，文本改动后其余选区随版本号变化自动失效；含其余选区时按事务恢复。
         if !extra.is_empty() {
             self.restore_extra(extra);
-        }
-    }
-
-    /// 记录最近一次改动（`revision` 已递增）的起始行 `line`。
-    fn note_edit(&mut self, line: usize) {
-        self.edits.push_back((self.revision, line));
-        if self.edits.len() > EDIT_LOG {
-            self.edits.pop_front();
-        }
-    }
-
-    /// 返回从版本 `revision` 至今始终未变的开头行数：此后的每次改动都位于这些行之下。
-    ///
-    /// 只记录最近 `EDIT_LOG` 次改动；版本更早，或期间发生了编辑以外的变化（从磁盘重新读取、
-    /// 更换语言）时返回 0。版本未变时返回 `usize::MAX`。
-    pub fn unchanged_lines_since(&self, revision: u64) -> usize {
-        let mut unchanged = usize::MAX;
-        let mut count = 0;
-        for &(at, line) in self.edits.iter().rev().take_while(|(at, _)| *at > revision) {
-            debug_assert!(at <= self.revision);
-            unchanged = unchanged.min(line);
-            count += 1;
-        }
-        if self.revision.checked_sub(revision) == Some(count) {
-            unchanged
-        } else {
-            0
         }
     }
 
@@ -1270,9 +1434,13 @@ impl Document {
     pub(crate) fn after_change(&mut self, first_offset: usize) {
         let line = self.text.line_of(first_offset);
         self.highlighter.invalidate_from(line);
+        self.finish_change(first_offset, line);
+    }
+
+    fn finish_change(&mut self, first_offset: usize, line: usize) {
         self.sticky_memo.edited(self.revision, line);
         self.revision += 1;
-        self.note_edit(line);
+        self.note_edit(line, first_offset);
         self.refresh_folds();
         // 正在预览的 SVG 内容变化（例如文件被外部修改后重新读取）时，按新内容重新绘制。
         if self.picture.is_some() {
@@ -1281,22 +1449,18 @@ impl Document {
     }
 }
 
-/// 是否第 `line` 行（从 0 起）的开头处于多行字符串或块注释中。
-///
-/// 普通文档只使用已经推算好的高亮状态，不向后推算，尚未推算到的行视为不在其中；大文件按
-/// `HIGHLIGHT_LOOKBACK` 回看推算。
+/// 行首是否处于跨行结构中。
 pub(crate) fn starts_quoted(highlighter: &mut Highlighter, text: &Content, line: usize) -> bool {
-    match text {
-        Content::Rope(rope) => rope_starts_quoted(highlighter, rope, line),
-        Content::Large(large) => {
-            highlighter.state_near(&**large, line, HIGHLIGHT_LOOKBACK) != LineState::Normal
-        }
+    if highlighter.known_quoted(line).is_none() {
+        highlighter.prepare(text, line);
     }
+    highlighter.known_quoted(line).unwrap_or(false)
 }
 
 /// 同 [`starts_quoted`]，文本为整体载入内存的 `rope`。
 pub(crate) fn rope_starts_quoted(highlighter: &mut Highlighter, rope: &Rope, line: usize) -> bool {
-    highlighter
-        .state_at(rope, line, 0)
-        .is_some_and(|s| s != LineState::Normal)
+    if highlighter.known_quoted(line).is_none() {
+        highlighter.prepare(rope, line);
+    }
+    highlighter.known_quoted(line).unwrap_or(false)
 }
