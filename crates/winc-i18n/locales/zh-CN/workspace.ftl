@@ -442,3 +442,6 @@ tasks-loading = 正在读取…
 tasks-empty = 没有找到任务
 tasks-no-changes = 没有改动
 tasks-file-count = { $count } 个文件
+tasks-patch-copied = 已复制补丁
+tasks-patch-saved = 已保存补丁 { $name }
+tasks-patch-empty = 没有可以生成补丁的改动

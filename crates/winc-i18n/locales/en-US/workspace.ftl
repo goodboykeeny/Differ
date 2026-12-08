@@ -527,3 +527,6 @@ tasks-loading = Loading…
 tasks-empty = No tasks found
 tasks-no-changes = No changes
 tasks-file-count = { $count } files
+tasks-patch-copied = Copied the patch
+tasks-patch-saved = Saved the patch to { $name }
+tasks-patch-empty = No changes to make a patch from

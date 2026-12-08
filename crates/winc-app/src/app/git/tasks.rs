@@ -63,6 +63,12 @@ enum TaskLoaded {
         title: String,
         view: Result<Box<DiffView>, String>,
     },
+    /// 一个项目或一个文件的补丁：`name` 是默认的文件名，`save` 为 `true` 时存成文件，否则复制。
+    Patch {
+        name: String,
+        save: bool,
+        result: Result<Vec<u8>, String>,
+    },
 }
 
 /// 任务视图的状态。
@@ -399,6 +405,90 @@ impl App {
         });
     }
 
+    /// 右键点在任务视图里的项目或文件上：返回项目的工作树目录，点在文件上时还有文件的路径。
+    pub(in crate::app) fn task_context_target(
+        &self,
+        x: f32,
+        y: f32,
+    ) -> Option<(PathBuf, Option<PathBuf>)> {
+        if !self.tasks_shown() || !self.task_list().contains(x, y) {
+            return None;
+        }
+        let hit = (self.hits.tasks.iter()).find(|(rect, _)| rect.contains(x, y))?;
+        let (p, f) = match hit.1 {
+            TaskTarget::Project(p) => (p, None),
+            TaskTarget::File(p, f) => (p, Some(f)),
+            _ => return None,
+        };
+        let project = self.tasks.changes.get(p)?;
+        let file = match f {
+            Some(f) => Some(project.files.get(f)?.path.clone()),
+            None => None,
+        };
+        Some((project.root.clone(), file))
+    }
+
+    /// 在后台生成工作树 `root` 里任务改动的补丁（给了 `file` 时只是这个文件的），生成后复制到
+    /// 剪贴板，`save` 为 `true` 时让用户选位置存成文件。
+    pub(in crate::app) fn make_task_patch(&mut self, root: &Path, file: Option<&Path>, save: bool) {
+        let Some(project) = self.tasks.changes.iter().find(|c| c.root == root) else {
+            return;
+        };
+        let files: Vec<CommitFile> = match file {
+            Some(path) => (project.files.iter())
+                .filter(|f| f.path == path)
+                .cloned()
+                .collect(),
+            None => project.files.clone(),
+        };
+        if files.is_empty() {
+            self.flash(t!("tasks-patch-empty"));
+            return;
+        }
+        let whole = file.is_none();
+        // 默认的文件名：任务名和项目名，单个文件时再加文件名；分支名里的 `/` 不能出现在文件名里。
+        let mut name = self.tasks.selected.clone().unwrap_or_default();
+        name.push('-');
+        name.push_str(&project.name);
+        if let Some(path) = file {
+            name.push('-');
+            name.push_str(&winc_editor::display_name(path));
+        }
+        let name: String = (name.chars())
+            .map(|c| {
+                if matches!(c, '/' | '\\' | ':') {
+                    '-'
+                } else {
+                    c
+                }
+            })
+            .collect();
+        let name = format!("{name}.patch");
+        let (root, base) = (project.root.clone(), project.base.clone());
+        let sender = self.tasks.results.0.clone();
+        self.spawn_git(UserEvent::Tasks, move |tool| {
+            let result = match tool {
+                Ok(git) => {
+                    git.task_patch(&root, base.as_deref(), &files, whole, &Cancel::default())
+                }
+                Err(e) => Err(unusable(&e)),
+            };
+            let _ = sender.send(TaskLoaded::Patch { name, save, result });
+        });
+    }
+
+    /// 把补丁写进 `path`。
+    pub(in crate::app) fn write_task_patch(&mut self, path: &Path, patch: &[u8]) {
+        let name = winc_editor::display_name(path).into_owned();
+        match winc_backend::fs::write(path, patch) {
+            Ok(()) => self.flash(t!("tasks-patch-saved", name = name)),
+            Err(e) => self.notify(
+                NoticeKind::Error,
+                t!("workspace-save-failed", name = name, error = e.to_string()),
+            ),
+        }
+    }
+
     /// 接收后台任务送回的结果。
     pub(in crate::app) fn poll_tasks(&mut self) {
         while let Ok(loaded) = self.tasks.results.1.try_recv() {
@@ -439,6 +529,18 @@ impl App {
                         self.open_task_file(p, f);
                     }
                 }
+                TaskLoaded::Patch { name, save, result } => match result {
+                    // 只有权限位之类看不出内容的改动时补丁可能是空的：不复制、不保存空的内容。
+                    Ok(patch) if patch.is_empty() => self.flash(t!("tasks-patch-empty")),
+                    Ok(patch) if save => self.pick(crate::app::Pick::SavePatch { name, patch }),
+                    Ok(patch) => {
+                        // 剪贴板里只能是文本。
+                        let patch = String::from_utf8_lossy(&patch).into_owned();
+                        self.set_clipboard(patch, false);
+                        self.flash(t!("tasks-patch-copied"));
+                    }
+                    Err(e) => self.notify(NoticeKind::Error, t!("git-log-patch-failed", error = e)),
+                },
                 TaskLoaded::Diff {
                     request,
                     at,
