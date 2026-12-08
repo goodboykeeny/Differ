@@ -30,11 +30,11 @@ impl App {
         self.git.commit.set_lists(lists);
     }
 
-    /// 修改当前仓库的自定义更改列表并记到状态文件里。
-    fn update_change_lists(&mut self, change: impl FnOnce(&mut Vec<ChangeList>)) {
-        let Some(root) = self.git.root.clone() else {
-            return;
-        };
+    /// 修改根目录为 `root` 的仓库的自定义更改列表并记到状态文件里。
+    ///
+    /// 状态文件由各个窗口共用，`change` 拿到的是文件里现在的列表，顺序可能已经和这个窗口里
+    /// 显示的不同：列表按名称找，不按位置。
+    fn update_change_lists(&mut self, root: PathBuf, change: impl FnOnce(&mut Vec<ChangeList>)) {
         self.update_state(|state| {
             let repos = &mut state.change_lists;
             let at = repos.iter().position(|(repo, _)| *repo == root);
@@ -111,18 +111,32 @@ impl App {
     /// 把 `paths` 移到第 `list` 个自定义更改列表；`None` 是移回默认的「更改」。
     pub(in crate::app) fn move_to_change_list(&mut self, paths: &[PathBuf], list: Option<u8>) {
         let paths = self.change_list_paths(paths);
+        let Some(root) = self.git.root.clone() else {
+            return;
+        };
+        let name = match list {
+            Some(i) => match self.git.commit.lists().get(usize::from(i)) {
+                Some(list) => Some(list.name.clone()),
+                None => return,
+            },
+            None => None,
+        };
         if paths.is_empty() {
             return;
         }
-        self.update_change_lists(|lists| {
-            if list.is_some_and(|i| usize::from(i) >= lists.len()) {
-                return;
-            }
+        self.update_change_lists(root, |lists| {
+            let at = match &name {
+                Some(name) => match lists.iter().position(|l| l.name == *name) {
+                    Some(at) => Some(at),
+                    None => return,
+                },
+                None => None,
+            };
             for other in lists.iter_mut() {
                 other.files.retain(|f| !paths.contains(f));
             }
-            if let Some(list) = list.and_then(|i| lists.get_mut(usize::from(i))) {
-                list.files.extend(paths);
+            if let Some(at) = at {
+                lists[at].files.extend(paths);
             }
         });
     }
@@ -130,19 +144,27 @@ impl App {
     /// 输入新的更改列表的名称；回车后新建并把 `paths` 移进去。
     pub(in crate::app) fn ask_new_change_list(&mut self, paths: Vec<PathBuf>) {
         let paths = self.change_list_paths(&paths);
+        let Some(repo) = self.git.root.clone() else {
+            return;
+        };
         self.open_prompt(
-            crate::app::PromptKind::NewChangeList(paths),
+            crate::app::PromptKind::NewChangeList { repo, paths },
             crate::field::TextField::default(),
         );
     }
 
-    /// 新建名为 `name` 的更改列表并把 `paths` 移进去；已有同名的列表时移进那一个。
-    pub(in crate::app) fn new_change_list(&mut self, name: &str, paths: Vec<PathBuf>) {
+    /// 在仓库 `repo` 里新建名为 `name` 的更改列表并把 `paths` 移进去；已有同名的列表时移进那一个。
+    pub(in crate::app) fn new_change_list(
+        &mut self,
+        repo: PathBuf,
+        name: &str,
+        paths: Vec<PathBuf>,
+    ) {
         let name = name.trim().to_owned();
         if name.is_empty() {
             return;
         }
-        self.update_change_lists(|lists| {
+        self.update_change_lists(repo, |lists| {
             let at = lists.iter().position(|l| l.name == name);
             if at.is_none() && lists.len() >= CommitGroup::MAX_LISTS {
                 return;
@@ -163,18 +185,24 @@ impl App {
             return;
         };
         let old = old.name.clone();
+        let Some(repo) = self.git.root.clone() else {
+            return;
+        };
         let mut field = crate::field::TextField::default();
         field.set_text(&old);
-        self.open_prompt(crate::app::PromptKind::RenameChangeList { old }, field);
+        self.open_prompt(
+            crate::app::PromptKind::RenameChangeList { repo, old },
+            field,
+        );
     }
 
-    /// 把名为 `old` 的更改列表改名为 `name`；名称为空或已有同名的列表时不改。
-    pub(in crate::app) fn rename_change_list(&mut self, old: &str, name: &str) {
+    /// 把仓库 `repo` 里名为 `old` 的更改列表改名为 `name`；名称为空或已有同名的列表时不改。
+    pub(in crate::app) fn rename_change_list(&mut self, repo: PathBuf, old: &str, name: &str) {
         let name = name.trim().to_owned();
         if name.is_empty() || name == old {
             return;
         }
-        self.update_change_lists(|lists| {
+        self.update_change_lists(repo, |lists| {
             if lists.iter().any(|l| l.name == name) {
                 return;
             }
@@ -187,14 +215,13 @@ impl App {
     /// 删除第 `list` 个更改列表：里面的文件回到默认的「更改」。
     pub(in crate::app) fn delete_change_list(&mut self, list: u8) {
         let at = usize::from(list);
-        if at >= self.git.commit.lists().len() {
+        let Some(name) = self.git.commit.lists().get(at).map(|l| l.name.clone()) else {
             return;
-        }
+        };
+        let Some(root) = self.git.root.clone() else {
+            return;
+        };
         self.git.commit.forget_list(at);
-        self.update_change_lists(|lists| {
-            if at < lists.len() {
-                lists.remove(at);
-            }
-        });
+        self.update_change_lists(root, |lists| lists.retain(|l| l.name != name));
     }
 }

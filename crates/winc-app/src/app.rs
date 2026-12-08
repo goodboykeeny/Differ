@@ -375,9 +375,9 @@ pub enum PromptKind {
     /// 分支的新名称；`old` 为当前名称。
     RenameBranch { old: String },
     /// 新的更改列表的名称；回车后把这些文件移进去。
-    NewChangeList(Vec<PathBuf>),
+    NewChangeList { repo: PathBuf, paths: Vec<PathBuf> },
     /// 更改列表的新名称；`old` 为当前名称。
-    RenameChangeList { old: String },
+    RenameChangeList { repo: PathBuf, old: String },
     /// Vim 模式下查找的模式；`forward` 为真时向后文查找。
     VimSearch { forward: bool },
     /// Vim 模式的命令行。
@@ -398,7 +398,7 @@ impl PromptKind {
                 | Self::StashFiles(_)
                 | Self::NewTag { .. }
                 | Self::RenameBranch { .. }
-                | Self::NewChangeList(_)
+                | Self::NewChangeList { .. }
                 | Self::RenameChangeList { .. }
         )
     }

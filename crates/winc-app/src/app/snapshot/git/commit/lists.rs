@@ -92,8 +92,8 @@ fn deleting_a_change_list_returns_its_files_to_changes() {
     };
     let main = root.join("src/main.rs");
     app.run_action(Action::ShowCommit);
-    app.new_change_list("first", Vec::new());
-    app.new_change_list("second", vec![main.clone()]);
+    app.new_change_list(root.clone(), "first", Vec::new());
+    app.new_change_list(root.clone(), "second", vec![main.clone()]);
     paint(&mut app);
     // 右键点在自定义列表的标题行上：菜单是重命名、删除。
     let (band, _) = *(app.hits.commit.iter())
@@ -111,5 +111,27 @@ fn deleting_a_change_list_returns_its_files_to_changes() {
     assert!(app.git.commit.holds(CommitGroup::Changes, entry));
     assert_eq!(app.git.commit.lists().len(), 1);
     assert_eq!(app.git.commit.lists()[0].name, "first");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_change_list_prompt_edits_the_repository_it_was_opened_for() {
+    let Some((mut app, root)) = git_app("git-change-lists-prompt", false) else {
+        return;
+    };
+    let main = root.join("src/main.rs");
+    app.run_action(Action::ShowCommit);
+    paint(&mut app);
+    app.open_context_menu(MenuTarget::CommitFile(main.clone()), (0.0, 0.0));
+    app.run_menu_command(MenuCommand::CommitNewList);
+    // 输入框开着的时候换了仓库：列表仍然建在原来的仓库里。
+    let other = root.join("elsewhere");
+    app.git.root = Some(other.clone());
+    app.bars.goto_input.as_mut().unwrap().set_text("local");
+    app.submit_prompt();
+    assert_eq!(app.state.change_lists.len(), 1);
+    assert_eq!(app.state.change_lists[0].0, root);
+    assert_eq!(app.state.change_lists[0].1[0].files, [main]);
+    assert!(app.git.commit.lists().is_empty());
     let _ = std::fs::remove_dir_all(&root);
 }

@@ -342,12 +342,39 @@ impl CommitState {
     /// 「更改」一组里。
     pub fn holds(&self, group: CommitGroup, entry: &Entry) -> bool {
         match group {
-            CommitGroup::List(i) => self.list_of(entry) == Some(i),
-            CommitGroup::Changes => {
-                group.holds(entry, self.staging) && self.list_of(entry).is_none()
+            CommitGroup::List(_) | CommitGroup::Changes => {
+                self.holds_listed(group, entry, self.list_of(entry))
             }
             _ => group.holds(entry, self.staging),
         }
+    }
+
+    /// 同 [`CommitState::holds`]，`list` 是已经查好的 [`CommitState::list_of`]。
+    fn holds_listed(&self, group: CommitGroup, entry: &Entry, list: Option<u8>) -> bool {
+        match group {
+            CommitGroup::List(i) => list == Some(i),
+            CommitGroup::Changes => group.holds(entry, self.staging) && list.is_none(),
+            _ => group.holds(entry, self.staging),
+        }
+    }
+
+    /// 各个文件归入的自定义更改列表，与 `status.entries` 一一对应：文件很多时一次查完。
+    fn lists_of(&self, status: &Status) -> Vec<Option<u8>> {
+        if self.lists.is_empty() || self.staging {
+            return vec![None; status.entries.len()];
+        }
+        let mut listed: HashMap<&Path, u8> = HashMap::new();
+        for (i, list) in self.lists.iter().enumerate() {
+            let Ok(i) = u8::try_from(i) else { break };
+            for file in &list.files {
+                listed.entry(file.as_path()).or_insert(i);
+            }
+        }
+        let list = |e: &Entry| {
+            let at = listed.get(e.path.as_path()).copied()?;
+            CommitGroup::Changes.holds(e, false).then_some(at)
+        };
+        status.entries.iter().map(list).collect()
     }
 
     /// 组的标题：自定义的更改列表是它的名称。
@@ -374,12 +401,13 @@ impl CommitState {
     /// 空的组不显示。`root` 是仓库的根目录，文件的路径按它算相对路径。
     pub(in crate::app::git) fn build_rows(&self, status: &Status, root: &Path) -> CommitRows {
         let mut out = CommitRows::default();
+        let listed = self.lists_of(status);
         for group in CommitGroup::all() {
             let files: Vec<(usize, &Path)> = status
                 .entries
                 .iter()
                 .enumerate()
-                .filter(|(_, e)| self.holds(group, e))
+                .filter(|(i, e)| self.holds_listed(group, e, listed[*i]))
                 .map(|(i, e)| (i, e.path.strip_prefix(root).unwrap_or(&e.path)))
                 .collect();
             // 自定义的更改列表空着也显示：可以改名、删除。

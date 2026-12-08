@@ -254,7 +254,7 @@ pub(super) fn draw_goto(app: &mut App, frame: &mut Frame<'_>) {
                 t!("workspace-rename-branch-placeholder"),
                 t!("workspace-rename-branch-hint").to_owned(),
             ),
-            crate::app::PromptKind::NewChangeList(_) => (
+            crate::app::PromptKind::NewChangeList { .. } => (
                 t!("workspace-new-change-list-title"),
                 t!("workspace-change-list-placeholder"),
                 t!("workspace-new-change-list-hint").to_owned(),
