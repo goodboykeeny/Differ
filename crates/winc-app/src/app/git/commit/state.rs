@@ -340,7 +340,9 @@ impl CommitState {
 
     /// `group` 是不是现在显示着的自定义更改列表：勾选式下已有的那些，空着也显示。
     fn list_shown(&self, group: CommitGroup) -> bool {
-        matches!(group, CommitGroup::List(i) if !self.staging && usize::from(i) < self.lists.len())
+        self.lists_shown()
+            && (group == CommitGroup::Changes
+                || matches!(group, CommitGroup::List(i) if usize::from(i) < self.lists.len()))
     }
 
     /// `entry` 归入的自定义更改列表：只有勾选式下「更改」一组的文件可以归入。

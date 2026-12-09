@@ -8,6 +8,7 @@
 //! 绘制在 `view/git/commit.rs`，点击区域见 `commit_hits`。
 
 mod actions;
+mod change_drag;
 mod compose;
 mod generate;
 mod ignore;
@@ -872,6 +873,8 @@ pub(crate) struct CommitState {
     pub(super) prefilled: bool,
     /// 当前仓库自定义的更改列表，记在状态文件里（见 [`App::sync_change_lists`]）。
     lists: Vec<winc_config::ChangeList>,
+    /// 非活动仓库的文件也按列表绘制；逐行命中与汇总不应重新线性扫描所有列表文件。
+    list_membership: HashMap<PathBuf, HashMap<PathBuf, u8>>,
     /// 收起的组（下标是 `CommitGroup as usize`）。
     collapsed: [bool; CommitGroup::COUNT],
     /// 平铺显示（不按目录排成树）：每个文件一行，名字后面淡色写所在目录。默认平铺；用标题行的
@@ -908,6 +911,9 @@ pub(crate) struct CommitState {
     pub selected: Option<PathBuf>,
     /// 多选时选中的文件及优先显示选中状态的组。为空时只有 `selected` 算选中。
     marked: HashMap<PathBuf, Option<CommitGroup>>,
+    change_drag: Option<change_drag::ChangeDrag>,
+    /// Layout version used by the last painted hit table.
+    pub(crate) hits_layout: u64,
     /// 选中的另一个仓库中的文件（仓库的根目录，文件）：预览该文件的差异，不切换当前仓库；与
     /// `selected` 只有一个有值。
     pub(crate) other_selected: Option<(PathBuf, PathBuf)>,
@@ -1059,6 +1065,7 @@ impl Default for CommitState {
             index_version: 0,
             prefilled: false,
             lists: Vec::new(),
+            list_membership: HashMap::new(),
             collapsed: [false; CommitGroup::COUNT],
             flat: true,
             sort: CommitSort::Path,
@@ -1074,6 +1081,8 @@ impl Default for CommitState {
             shift: None,
             selected: None,
             marked: HashMap::new(),
+            change_drag: None,
+            hits_layout: 0,
             other_selected: None,
             anchor: None,
             cursor: None,

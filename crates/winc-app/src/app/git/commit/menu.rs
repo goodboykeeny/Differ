@@ -390,11 +390,18 @@ impl App {
                 .collect();
             for repo in repos {
                 self.git.commit.other_folds.insert((repo.clone(), None));
+                let named = self
+                    .change_lists_for_repo(&repo)
+                    .len()
+                    .min(CommitGroup::MAX_LISTS);
                 for group in [
                     OtherGroup::Staged,
                     OtherGroup::Changes,
                     OtherGroup::Untracked,
-                ] {
+                ]
+                .into_iter()
+                .chain((0..named).map(|i| OtherGroup::List(i as u8)))
+                {
                     self.git
                         .commit
                         .other_folds

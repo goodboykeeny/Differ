@@ -61,6 +61,11 @@ impl App {
         if let Some(on) = self.log_filter_checked(command) {
             return Some(on);
         }
+        if command == MenuCommand::CommitActivateList
+            && let Some(MenuTarget::CommitList(_, name)) = target
+        {
+            return Some(self.is_active_change_list(name.as_deref()));
+        }
         if command == MenuCommand::CommitAmend {
             return Some(self.git.commit.amend);
         }

@@ -5,6 +5,7 @@ use super::*;
 use crate::app::SyncState;
 
 mod actions;
+mod change_drag;
 mod checks;
 mod compose;
 mod generate;

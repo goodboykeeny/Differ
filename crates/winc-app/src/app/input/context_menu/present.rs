@@ -173,8 +173,8 @@ impl App {
             MenuTarget::SearchResult(path, m)
         } else if let Some(i) = self.stash_context_target(x, y) {
             MenuTarget::StashRow(i)
-        } else if let Some(list) = self.commit_list_context_target(x, y) {
-            MenuTarget::CommitList(list)
+        } else if let Some(target) = self.commit_list_context_target(x, y) {
+            target
         } else if let Some(oid) = self.history_context_target(x, y) {
             MenuTarget::HistoryCommit(oid)
         } else if let Some(root) = self.commit_repository_target(x, y) {
@@ -841,7 +841,9 @@ impl App {
                 self.add_change_list_menu(&mut menu, &paths);
                 menu
             }
-            MenuTarget::CommitList(_) => self.change_list_group_menu(),
+            MenuTarget::CommitList(repo, name) => {
+                self.change_list_group_menu(repo, name.as_deref())
+            }
             MenuTarget::CommitFile(path) => {
                 // 更改列表中有未跟踪的目录，目录也可以在文件管理器中显示。
                 let mut menu = commit_file_menu(
@@ -1040,7 +1042,9 @@ impl App {
             | MenuTarget::LogCommits(_) => Context::Editor,
             MenuTarget::Terminal(..) | MenuTarget::TerminalTab(_) => Context::Terminal,
             MenuTarget::SearchResult(..) => Context::Panel,
-            MenuTarget::CommitFile(_) | MenuTarget::Repository(_) => Context::Changes,
+            MenuTarget::CommitFile(_) | MenuTarget::CommitList(..) | MenuTarget::Repository(_) => {
+                Context::Changes
+            }
             _ => Context::Other,
         };
         // 状态栏的菜单行为类似弹出式按钮：系统菜单把当前选中的项显示在被点击的位置上（可以超出

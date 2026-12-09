@@ -763,7 +763,11 @@ impl App {
             .is_some_and(|path| state.recent_alias(path) != self.state.recent_alias(path));
         let recent_changed = alias_changed || state.recent_display_changed(&self.state);
         let system_changed = system_recents_changed(&self.state, &state);
+        let lists_changed = self.state.change_lists != state.change_lists;
         self.state = state;
+        if lists_changed {
+            self.sync_change_lists();
+        }
         if system_changed {
             self.sync_system_recents();
         }

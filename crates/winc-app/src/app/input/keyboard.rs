@@ -107,6 +107,12 @@ impl App {
         self.check_lsp_rename();
 
         if matches!(event.logical_key, Key::Named(NamedKey::Escape))
+            && matches!(self.pointer.drag, Drag::ChangeFiles { .. })
+        {
+            self.finish_change_drag(false);
+            return;
+        }
+        if matches!(event.logical_key, Key::Named(NamedKey::Escape))
             && self.tree_dragging().is_some()
         {
             self.cancel_tree_drag();

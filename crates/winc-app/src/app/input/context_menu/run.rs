@@ -47,11 +47,9 @@ impl App {
             MenuTarget::Tree(path) => self.run_tree_command(command, path),
             MenuTarget::Tab(id) => self.run_tab_command(command, id),
             MenuTarget::CommitFile(path) => self.run_commit_file_command(command, path),
-            MenuTarget::CommitList(list) => match command {
-                MenuCommand::CommitRenameList => self.ask_rename_change_list(list),
-                MenuCommand::CommitDeleteList => self.delete_change_list(list),
-                _ => {}
-            },
+            MenuTarget::CommitList(repo, name) => {
+                self.run_change_list_group_command(command, repo, name)
+            }
             MenuTarget::Repository(root) => self.run_repository_command(command, &root),
             // 提交上的分支子菜单：分支按弹出菜单时的列表解释。
             MenuTarget::LogCommit(_) | MenuTarget::HistoryCommit(_)

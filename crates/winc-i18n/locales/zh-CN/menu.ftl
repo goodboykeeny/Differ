@@ -248,6 +248,7 @@ menu-commit-expand-all = 全部展开
 menu-commit-collapse-all = 全部折叠
 menu-commit-move-to-list = 移到更改列表
 menu-commit-new-list = 新建更改列表…
+menu-commit-activate-list = 设为活动更改列表
 menu-commit-rename-list = 重命名更改列表…
 menu-commit-delete-list = 删除更改列表
 menu-commit-undo = 撤销提交

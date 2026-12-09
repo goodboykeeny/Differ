@@ -167,6 +167,7 @@ impl App {
 
         self.end_stale_text_drag();
         match self.pointer.drag {
+            Drag::ChangeFiles { from, moving } => self.move_change_drag((x, y), from, moving),
             Drag::SearchDialog { grab } => self.move_search_dialog(x, y, grab),
             Drag::SearchDialogEdge { edge, from, rect } => {
                 self.resize_search_dialog((x, y), edge, (from, rect));
@@ -719,6 +720,9 @@ impl App {
     /// 是否需要逐帧自动滚动：正在拖选、列选择或拖动文字，鼠标位于编辑区边缘之外，且该方向仍可
     /// 滚动；拖动预览中的块时见 [`App::markdown_drag_autoscrolling`]。
     pub(in crate::app) fn drag_autoscrolling(&self) -> bool {
+        if matches!(self.pointer.drag, Drag::ChangeFiles { .. }) {
+            return self.change_drag_edge().is_some();
+        }
         if self.pointer.drag == Drag::MarkdownBlock {
             return self.markdown_drag_autoscrolling();
         }

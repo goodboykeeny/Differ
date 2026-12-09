@@ -65,16 +65,50 @@ impl App {
         menu.insert(at.unwrap_or(menu.len()), lists);
     }
 
-    /// 右键点在提交视图里一个自定义更改列表的标题行上：返回它是第几个列表。
-    pub(super) fn commit_list_context_target(&self, x: f32, y: f32) -> Option<u8> {
-        if !self.commit_shown() || self.git.commit.hits_generation != self.git.generation {
+    /// 捕获标题行所属仓库和列表。非活动仓库的「更改」先切到该仓库，沿用相同的管理操作。
+    pub(super) fn commit_list_context_target(&mut self, x: f32, y: f32) -> Option<MenuTarget> {
+        if !self.commit_shown()
+            || self.git.commit.staging()
+            || self.git.commit.hits_generation != self.git.generation
+        {
             return None;
         }
-        match hit(&self.hits.commit, x, y)? {
-            CommitTarget::Group(CommitGroup::List(list))
-            | CommitTarget::GroupCheck(CommitGroup::List(list)) => Some(list),
-            _ => None,
-        }
+        let group = match hit(&self.hits.commit, x, y)? {
+            CommitTarget::Group(g) | CommitTarget::GroupCheck(g) | CommitTarget::GroupRevert(g) => {
+                g
+            }
+            CommitTarget::Sticky(row, _) => match self.commit_rows().get(row)? {
+                CommitRow::Group(g) => *g,
+                _ => return None,
+            },
+            CommitTarget::OtherGroup(repo, g)
+            | CommitTarget::OtherGroupFiles(repo, g)
+            | CommitTarget::OtherGroupRevert(repo, g) => {
+                let root = self.git.repositories.get(repo)?.clone();
+                let name = match g {
+                    OtherGroup::Changes => None,
+                    OtherGroup::List(i) => Some(
+                        self.change_lists_for_repo(&root)
+                            .get(usize::from(i))?
+                            .name
+                            .clone(),
+                    ),
+                    _ => return None,
+                };
+                self.press_commit(CommitTarget::OtherRepository(repo));
+                self.named_group(&root, name.as_deref())?
+            }
+            _ => return None,
+        };
+        let name = match group {
+            CommitGroup::Changes => None,
+            CommitGroup::List(i) => Some(self.git.commit.lists().get(usize::from(i))?.name.clone()),
+            _ => return None,
+        };
+        self.focus = Focus::CommitList;
+        let paths = self.change_list_members(group);
+        self.select_commit_files(paths);
+        Some(MenuTarget::CommitList(self.git.root.clone()?, name))
     }
 
     /// 右键点在提交视图里的一条储藏上：返回它是第几条储藏。

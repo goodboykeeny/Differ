@@ -181,8 +181,14 @@ fn draw_group_row(
                 | CommitTarget::GroupStage(g)
         ) if g == group
     );
-    if hovered {
-        frame.rect_clipped(shade, RADIUS_ROW, p.hover, list);
+    let drop_target = app.change_drop_group() == Some(group);
+    if drop_target || hovered {
+        let color = if drop_target {
+            p.accent.alpha(0.22)
+        } else {
+            p.hover
+        };
+        frame.rect_clipped(shade, RADIUS_ROW, color, list);
     }
     let open = !app.git.commit.group_collapsed(group);
     chevron(app, frame, (r.arrow_x(0), cy), (i, open), p.text_dim, list);
@@ -195,6 +201,7 @@ fn draw_group_row(
     r.checkbox(app, frame, group_check, cy, state);
     // 组标题：小一号的次要色字，右端一个写文件数的小圆角徽标；常态下徽标左侧汇总该组的 `+A −D`。
     let title = app.git.commit.group_title(group);
+    let active = matches!(group, CommitGroup::List(i) if app.git.commit.lists().get(usize::from(i)).is_some_and(|list| list.keep_in_default.is_some()));
     let title_x = group_check + ICON;
     label(
         frame,
@@ -202,7 +209,7 @@ fn draw_group_row(
         app.fonts.ui_small,
         (title_x, band),
         title,
-        p.text_muted,
+        if active { p.accent } else { p.text_muted },
         list,
     );
     let count = members.len().to_string();
