@@ -48,6 +48,21 @@ impl App {
         });
         let lists = lists.map(|(_, lists)| lists.clone()).unwrap_or_default();
         self.git.commit.set_lists(lists);
+        self.git.commit.list_membership = self
+            .state
+            .change_lists
+            .iter()
+            .map(|(root, lists)| {
+                let mut by_path = HashMap::new();
+                for (i, list) in lists.iter().take(CommitGroup::MAX_LISTS).enumerate() {
+                    for path in &list.files {
+                        by_path.entry(path.clone()).or_insert(i as u8);
+                    }
+                }
+                (root.clone(), by_path)
+            })
+            .collect();
+        *self.git.commit.other_rows.borrow_mut() = None;
     }
 
     /// 修改根目录为 `root` 的仓库的自定义更改列表并记到状态文件里。
@@ -124,12 +139,214 @@ impl App {
         Some(MenuEntry::Submenu(title, items))
     }
 
-    /// 自定义更改列表标题行的菜单：重命名、删除。
-    pub(in crate::app) fn change_list_group_menu(&self) -> Vec<MenuEntry> {
-        vec![
-            MenuEntry::Item(MenuCommand::CommitRenameList, true),
-            MenuEntry::Item(MenuCommand::CommitDeleteList, true),
-        ]
+    /// 活动列表只接收新出现的已跟踪改动。标记活动列表时已有的默认改动、手动移回默认的文件留在原处。
+    fn current_change_paths(&self) -> Vec<PathBuf> {
+        self.git
+            .status
+            .iter()
+            .flat_map(|s| &s.entries)
+            .filter(|e| CommitGroup::Changes.holds(e, false))
+            .map(|e| e.path.clone())
+            .collect()
+    }
+
+    fn activate_change_list(&mut self, root: PathBuf, name: Option<String>) {
+        let visible = self.current_change_paths();
+        self.update_change_lists(root, move |lists| {
+            if name
+                .as_ref()
+                .is_some_and(|n| !lists.iter().any(|l| &l.name == n))
+            {
+                return;
+            }
+            let assigned: HashSet<&PathBuf> = lists.iter().flat_map(|l| &l.files).collect();
+            let mut keep: Vec<PathBuf> = visible
+                .into_iter()
+                .filter(|p| !assigned.contains(p))
+                .collect();
+            keep.sort_unstable();
+            for list in lists {
+                list.keep_in_default = if Some(&list.name) == name.as_ref() {
+                    Some(std::mem::take(&mut keep))
+                } else {
+                    None
+                };
+            }
+        });
+    }
+
+    /// 一份新的、完整的 git status 到达：仅更新列表元数据，绝不修改 Git 或项目文件。
+    pub(in crate::app) fn route_new_changes(&mut self) {
+        if !self
+            .git
+            .commit
+            .lists()
+            .iter()
+            .any(|l| l.keep_in_default.is_some())
+            || !self.git.status.as_ref().is_some_and(|s| !s.truncated)
+        {
+            return;
+        }
+        let visible = self.current_change_paths();
+        let classify = move |lists: &[ChangeList]| {
+            let index = lists.iter().position(|l| l.keep_in_default.is_some())?;
+            let keep = lists[index].keep_in_default.as_ref()?;
+            let assigned: HashSet<&PathBuf> = lists.iter().flat_map(|l| &l.files).collect();
+            let known: HashSet<&PathBuf> = keep.iter().collect();
+            let (mut remaining, incoming): (Vec<_>, Vec<_>) = visible
+                .iter()
+                .filter(|p| !assigned.contains(*p))
+                .cloned()
+                .partition(|p| known.contains(p));
+            remaining.sort_unstable();
+            (remaining != *keep || !incoming.is_empty()).then_some((index, remaining, incoming))
+        };
+        if classify(self.git.commit.lists()).is_none() {
+            return;
+        }
+        let Some(root) = self.git.root.clone() else {
+            return;
+        };
+        self.update_change_lists(root, move |lists| {
+            if let Some((index, keep, incoming)) = classify(lists) {
+                lists[index].files.extend(incoming);
+                lists[index].keep_in_default = Some(keep);
+            }
+        });
+    }
+
+    /// 菜单始终按仓库和名称校验，避免窗口里弹着菜单时状态更新导致误操作。
+    pub(in crate::app) fn named_group(
+        &self,
+        repo: &Path,
+        name: Option<&str>,
+    ) -> Option<CommitGroup> {
+        if self.git.root.as_deref() != Some(repo) || self.git.commit.staging() {
+            return None;
+        }
+        match name {
+            None => Some(CommitGroup::Changes),
+            Some(name) => self
+                .git
+                .commit
+                .lists()
+                .iter()
+                .take(CommitGroup::MAX_LISTS)
+                .position(|l| l.name == name)
+                .map(|i| CommitGroup::List(i as u8)),
+        }
+    }
+
+    pub(in crate::app) fn change_list_members(&self, group: CommitGroup) -> Vec<PathBuf> {
+        let Some(status) = self.git.status.as_ref() else {
+            return Vec::new();
+        };
+        self.commit_rows()
+            .group(group)
+            .iter()
+            .filter_map(|&i| status.entries.get(i))
+            .map(|e| e.path.clone())
+            .collect()
+    }
+
+    pub(in crate::app) fn is_active_change_list(&self, name: Option<&str>) -> bool {
+        let active = self
+            .git
+            .commit
+            .lists()
+            .iter()
+            .find(|l| l.keep_in_default.is_some());
+        active.map(|l| l.name.as_str()) == name
+    }
+
+    /// 新建是同仓库的空列表，不是子列表，也不移动源列表里的文件。
+    pub(in crate::app) fn change_list_group_menu(
+        &self,
+        repo: &Path,
+        name: Option<&str>,
+    ) -> Vec<MenuEntry> {
+        let Some(group) = self.named_group(repo, name) else {
+            return vec![];
+        };
+        let lists = self.git.commit.lists();
+        let mut menu = vec![
+            MenuEntry::Item(
+                MenuCommand::CommitNewList,
+                lists.len() < CommitGroup::MAX_LISTS,
+            ),
+            MenuEntry::Item(
+                MenuCommand::CommitActivateList,
+                self.git.status.is_some() && !self.is_active_change_list(name),
+            ),
+            MenuEntry::Item(MenuCommand::CommitRenameList, name.is_some()),
+            MenuEntry::Item(MenuCommand::CommitDeleteList, name.is_some()),
+        ];
+        let paths = self.change_list_members(group);
+        if !paths.is_empty() {
+            let mut items = vec![MenuEntry::Item(
+                MenuCommand::CommitMoveToList(None),
+                name.is_some(),
+            )];
+            for (i, l) in lists.iter().take(CommitGroup::MAX_LISTS).enumerate() {
+                items.push(MenuEntry::Item(
+                    MenuCommand::CommitMoveToList(Some(i as u8)),
+                    Some(l.name.as_str()) != name,
+                ));
+            }
+            menu.extend([
+                MenuEntry::Separator,
+                MenuEntry::Item(MenuCommand::CommitCheck(true), true),
+                MenuEntry::Item(MenuCommand::CommitCheck(false), true),
+            ]);
+            if items.len() > 1 {
+                menu.push(MenuEntry::Submenu(
+                    t!("menu-commit-move-to-list").to_owned(),
+                    items,
+                ));
+            }
+            menu.extend([
+                MenuEntry::Separator,
+                MenuEntry::Item(
+                    MenuCommand::GitRollbackFile,
+                    !self.git.commit.busy && self.git.branch.running.is_none(),
+                ),
+                MenuEntry::Item(
+                    MenuCommand::GitStashFiles,
+                    !self.git.commit.busy && self.git.branch.running.is_none(),
+                ),
+            ]);
+        }
+        menu
+    }
+
+    pub(in crate::app) fn run_change_list_group_command(
+        &mut self,
+        command: MenuCommand,
+        repo: PathBuf,
+        name: Option<String>,
+    ) {
+        let Some(group) = self.named_group(&repo, name.as_deref()) else {
+            return;
+        };
+        match (command, group) {
+            (MenuCommand::CommitNewList, _) => self.ask_new_change_list(Vec::new()),
+            (MenuCommand::CommitActivateList, _) => self.activate_change_list(repo, name),
+            (MenuCommand::CommitRenameList, CommitGroup::List(i)) => self.ask_rename_change_list(i),
+            (MenuCommand::CommitDeleteList, CommitGroup::List(i)) => self.delete_change_list(i),
+            _ => {
+                let paths = self.change_list_members(group);
+                if paths.is_empty() {
+                    return;
+                }
+                match command {
+                    MenuCommand::CommitCheck(on) => self.set_commit_checked(&paths, on),
+                    MenuCommand::CommitMoveToList(list) => self.move_to_change_list(&paths, list),
+                    MenuCommand::GitRollbackFile => self.confirm_commit_rollback(paths),
+                    MenuCommand::GitStashFiles => self.ask_stash_files(paths),
+                    _ => {}
+                }
+            }
+        }
     }
 
     /// 把 `paths` 移到第 `list` 个自定义更改列表；`None` 是移回默认的「更改」。
@@ -161,6 +378,10 @@ impl App {
             }
             if let Some(at) = at {
                 lists[at].files.extend(paths);
+            } else if let Some(keep) = lists.iter_mut().find_map(|l| l.keep_in_default.as_mut()) {
+                keep.extend(paths);
+                keep.sort_unstable();
+                keep.dedup();
             }
         });
     }
@@ -198,7 +419,11 @@ impl App {
             }
             match at {
                 Some(at) => lists[at].files.extend(paths),
-                None => lists.push(ChangeList { name, files: paths }),
+                None => lists.push(ChangeList {
+                    name,
+                    files: paths,
+                    ..Default::default()
+                }),
             }
         });
     }
@@ -247,6 +472,15 @@ impl App {
             return;
         };
         self.git.commit.forget_list(at);
-        self.update_change_lists(root, move |lists| lists.retain(|l| l.name != name));
+        self.update_change_lists(root, move |lists| {
+            if let Some(i) = lists.iter().position(|l| l.name == name) {
+                let removed = lists.remove(i);
+                if let Some(keep) = lists.iter_mut().find_map(|l| l.keep_in_default.as_mut()) {
+                    keep.extend(removed.files);
+                    keep.sort_unstable();
+                    keep.dedup();
+                }
+            }
+        });
     }
 }

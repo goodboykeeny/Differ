@@ -48,6 +48,7 @@ fn changed_files_move_into_a_named_change_list_and_back() {
             vec![winc_config::ChangeList {
                 name: "local".into(),
                 files: vec![main.clone()],
+                ..Default::default()
             }],
         )]
     );
@@ -65,7 +66,10 @@ fn changed_files_move_into_a_named_change_list_and_back() {
     );
 
     // 重命名：标题行的菜单。
-    app.open_context_menu(MenuTarget::CommitList(0), (0.0, 0.0));
+    app.open_context_menu(
+        MenuTarget::CommitList(root.clone(), Some("local".into())),
+        (0.0, 0.0),
+    );
     app.run_menu_command(MenuCommand::CommitRenameList);
     app.bars.goto_input.as_mut().unwrap().set_text("later");
     app.submit_prompt();
@@ -78,7 +82,10 @@ fn changed_files_move_into_a_named_change_list_and_back() {
     app.run_menu_command(MenuCommand::CommitMoveToList(None));
     assert_eq!(group_titles(&app), [changes.clone(), "later".to_owned()]);
     paint(&mut app);
-    app.open_context_menu(MenuTarget::CommitList(0), (0.0, 0.0));
+    app.open_context_menu(
+        MenuTarget::CommitList(root.clone(), Some("later".into())),
+        (0.0, 0.0),
+    );
     app.run_menu_command(MenuCommand::CommitDeleteList);
     assert_eq!(group_titles(&app), [changes]);
     assert!(app.state.change_lists.is_empty());
@@ -101,10 +108,10 @@ fn deleting_a_change_list_returns_its_files_to_changes() {
         .unwrap();
     right_click(&mut app, (band.x + 60.0, band.y + band.h / 2.0));
     let commands: Vec<MenuCommand> = menu_commands(&app).into_iter().map(|(c, _)| c).collect();
-    assert_eq!(
-        commands,
-        [MenuCommand::CommitRenameList, MenuCommand::CommitDeleteList]
-    );
+    assert!(commands.contains(&MenuCommand::CommitNewList));
+    assert!(commands.contains(&MenuCommand::CommitActivateList));
+    assert!(commands.contains(&MenuCommand::CommitRenameList));
+    assert!(commands.contains(&MenuCommand::CommitDeleteList));
     app.run_menu_command(MenuCommand::CommitDeleteList);
     let status = app.git.status.clone().unwrap();
     let entry = status.entries.iter().find(|e| e.path == main).unwrap();
@@ -177,4 +184,94 @@ fn empty_change_lists_stay_listed_in_a_clean_repository() {
             .all(|(_, t)| !matches!(t, CommitTarget::Group(_)))
     );
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 真实标题命中、菜单、文本输入到状态刷新：旧改动不因切换活动列表而移动。
+#[test]
+fn header_menus_create_empty_siblings_and_route_only_new_changes() {
+    let Some((mut app, root)) = git_app("git-list-header-active", false) else {
+        return;
+    };
+    let main = root.join("src/main.rs");
+    app.run_action(Action::ShowCommit);
+    let right_header = |app: &mut App, target: CommitTarget| {
+        paint(app);
+        let (band, _) = app.hits.commit.iter().find(|(_, t)| *t == target).unwrap();
+        let point = (band.x + 60.0, band.y + band.h / 2.0);
+        right_click(app, point);
+    };
+    let submit_name = |app: &mut App, name: &str| {
+        app.run_menu_command(MenuCommand::CommitNewList);
+        assert_eq!(app.focus, Focus::Prompt);
+        app.bars.goto_input.as_mut().unwrap().set_text(name);
+        app.submit_prompt();
+    };
+    right_header(&mut app, CommitTarget::Group(CommitGroup::Changes));
+    assert!(menu_commands(&app).contains(&(MenuCommand::CommitDeleteList, false)));
+    submit_name(&mut app, "config");
+    right_header(&mut app, CommitTarget::Group(CommitGroup::List(0)));
+    submit_name(&mut app, "docs");
+    assert!(app.git.commit.lists().iter().all(|l| l.files.is_empty()));
+
+    right_header(&mut app, CommitTarget::Group(CommitGroup::List(0)));
+    app.run_menu_command(MenuCommand::CommitActivateList);
+    assert!(app.is_active_change_list(Some("config")));
+    assert!(app.git.commit.lists()[0].files.is_empty());
+    let added = root.join("later.txt");
+    std::fs::write(&added, "later\n").unwrap();
+    git_in(&root, &["add", "--", "later.txt"]);
+    app.git_refresh();
+    assert_eq!(
+        app.git.commit.lists()[0].files.as_slice(),
+        std::slice::from_ref(&added)
+    );
+    app.move_to_change_list(std::slice::from_ref(&added), None);
+    app.git_refresh();
+    assert!(app.git.commit.lists()[0].files.is_empty());
+    assert!(
+        app.change_list_members(CommitGroup::Changes)
+            .contains(&main)
+    );
+    assert!(
+        app.change_list_members(CommitGroup::Changes)
+            .contains(&added)
+    );
+    // 管理元数据不改实际文件或暂存区。
+    assert_eq!(std::fs::read_to_string(&added).unwrap(), "later\n");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// 从非活动仓库里的空列表新建同级列表，绝不能建到先前的活动仓库。
+#[test]
+fn secondary_repository_list_headers_are_visible_and_operate_on_the_owner() {
+    let Some((mut app, a, b)) = super::others::two_repositories("git-secondary-list-menu", false)
+    else {
+        return;
+    };
+    app.run_action(Action::ShowCommit);
+    app.new_change_list(b.clone(), "config", vec![b.join("src/main.rs")]);
+    app.new_change_list(b.clone(), "empty", Vec::new());
+    assert_eq!(app.git.root.as_deref(), Some(a.as_path()));
+    paint(&mut app);
+    let target = CommitTarget::OtherGroup(1, crate::app::OtherGroup::List(1));
+    let band = app
+        .hits
+        .commit
+        .iter()
+        .find(|(_, t)| *t == target)
+        .expect("inactive empty header")
+        .0;
+    right_click(&mut app, (band.x + 60.0, band.y + band.h / 2.0));
+    assert_eq!(app.git.root.as_deref(), Some(b.as_path()));
+    assert!(menu_commands(&app).contains(&(MenuCommand::CommitNewList, true)));
+    app.run_menu_command(MenuCommand::CommitNewList);
+    app.bars.goto_input.as_mut().unwrap().set_text("sibling");
+    app.submit_prompt();
+    assert!(app.change_lists_for_repo(&a).is_empty());
+    assert_eq!(app.change_lists_for_repo(&b).len(), 3);
+    assert_eq!(
+        app.change_lists_for_repo(&b)[0].files,
+        [b.join("src/main.rs")]
+    );
+    let _ = std::fs::remove_dir_all(a.parent().unwrap());
 }

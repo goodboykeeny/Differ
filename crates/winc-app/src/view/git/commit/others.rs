@@ -487,10 +487,14 @@ fn draw_other_group(
 ) {
     let p = &*app.palette;
     let staging = app.git.commit.staging();
-    let summary = app.other_status(repo, |_, status| {
+    let summary = app.other_status(repo, |root, status| {
         let mut count = 0usize;
         let (mut added, mut removed) = (0usize, 0usize);
-        for entry in status.entries.iter().filter(|e| group.holds(e, staging)) {
+        for entry in status
+            .entries
+            .iter()
+            .filter(|e| app.in_other_group(root, group, e))
+        {
             count += 1;
             if let Some((a, r)) =
                 file_line_stats(status, entry, staging, group == OtherGroup::Staged)
@@ -530,7 +534,12 @@ fn draw_other_group(
             CommitTarget::OtherGroupFiles(repo, group),
         ));
     }
-    let title = group.title();
+    let lists = app
+        .git
+        .repositories
+        .get(repo)
+        .map_or(&[][..], |root| app.change_lists_for_repo(root));
+    let title = group.title(lists);
     let title_x = check + ICON;
     ui_text_small(frame, app, title_x, band, title, p.text_muted, list);
     if hovered {

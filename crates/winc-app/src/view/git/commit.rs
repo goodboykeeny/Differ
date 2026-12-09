@@ -185,6 +185,7 @@ pub(in crate::view) fn draw_commit(app: &mut App, frame: &mut Frame<'_>) -> Opti
     let caret = draw_compose(app, frame, &parts, wrap, &mut hits);
     app.hits.commit = hits;
     app.git.commit.hits_generation = app.git.generation;
+    app.git.commit.hits_layout = app.commit_rows_version().1;
     app.git.commit.history.hits_drawn();
     caret
 }

@@ -960,6 +960,7 @@ impl App {
             self.git.decorations = status.decorations(root);
             self.git.ignored_paths = status.ignored.iter().cloned().collect();
             self.git.status = Some(status);
+            self.route_new_changes();
             self.git.generation += 1;
             self.carry_checks_in();
         }
@@ -1237,6 +1238,7 @@ impl App {
                     }
                     let rows = self.commit_shown().then(|| self.commit_rows());
                     let old = self.git.status.replace(status);
+                    self.route_new_changes();
                     self.git_count_lines();
                     self.carry_checks_in();
                     self.begin_commit_shift(old, rows);

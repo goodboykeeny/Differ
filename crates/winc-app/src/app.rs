@@ -555,6 +555,11 @@ impl Focus {
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Drag {
     None,
+    /// Commit-list metadata drag; paths are captured separately from live Git row indices.
+    ChangeFiles {
+        from: (f32, f32),
+        moving: bool,
+    },
     /// 拖动设置卡片的标题行；`grab` 是按下处相对卡片左上角的位置。
     SettingsCard {
         grab: (f32, f32),
@@ -1185,6 +1190,7 @@ impl App {
     /// 按住鼠标时切换到其他应用不会收到松开事件；若不结束拖动，切回后即使未按键，
     /// 移动鼠标时分隔条、选区、滚动条和标签仍会跟随移动。
     fn drop_drags(&mut self) {
+        self.finish_change_drag(false);
         self.cancel_tree_drag();
         self.cancel_tab_drag();
         self.cancel_terminal_tab_drag();

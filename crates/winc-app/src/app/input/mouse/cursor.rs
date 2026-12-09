@@ -18,6 +18,14 @@ impl App {
             self.set_cursor_icon(CursorIcon::Default);
             return;
         }
+        if matches!(self.pointer.drag, Drag::ChangeFiles { moving: true, .. }) {
+            self.set_cursor_icon(if self.change_drop_group().is_some() {
+                CursorIcon::Move
+            } else {
+                CursorIcon::NotAllowed
+            });
+            return;
+        }
         if matches!(self.pointer.drag, Drag::DiffSplit { .. }) {
             self.set_cursor_icon(CursorIcon::ColResize);
             return;

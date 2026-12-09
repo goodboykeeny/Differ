@@ -251,6 +251,7 @@ fn sample() -> State {
             PathBuf::from("/a/项目"),
             vec![ChangeList {
                 name: "本地".into(),
+                keep_in_default: Some(vec![PathBuf::from("/a/项目/old.rs")]),
                 files: vec![PathBuf::from("/a/项目/x.rs")],
             }],
         )],

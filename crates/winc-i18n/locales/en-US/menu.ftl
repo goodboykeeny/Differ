@@ -258,6 +258,7 @@ menu-commit-expand-all = Expand All
 menu-commit-collapse-all = Collapse All
 menu-commit-move-to-list = Move to Changelist
 menu-commit-new-list = New Changelist…
+menu-commit-activate-list = Set Active Changelist
 menu-commit-rename-list = Rename Changelist…
 menu-commit-delete-list = Delete Changelist
 menu-commit-undo = Undo Commit

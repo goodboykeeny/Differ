@@ -57,6 +57,8 @@ pub struct ChangeList {
     pub name: String,
     /// 归入这个列表的文件（绝对路径）。
     pub files: Vec<PathBuf>,
+    /// 活动列表用 Some 标记。内容是保留在默认「更改」中的现有改动；换活动列表不应搬动它们。
+    pub keep_in_default: Option<Vec<PathBuf>>,
 }
 
 /// 由程序维护的运行状态：最近目录、各目录的现场和项目工具选择。
@@ -1321,6 +1323,17 @@ fn change_lists(json: Option<&Json>) -> Vec<(PathBuf, Vec<ChangeList>)> {
         let files = files.unwrap_or_default().iter();
         Some(ChangeList {
             name: text(item, "name")?,
+            keep_in_default: item
+                .as_object()?
+                .get("keepInDefault")
+                .and_then(Json::as_array)
+                .map(|paths| {
+                    paths
+                        .iter()
+                        .filter_map(Json::as_str)
+                        .map(PathBuf::from)
+                        .collect()
+                }),
             files: (files.filter_map(Json::as_str).filter(|p| !p.is_empty()))
                 .map(PathBuf::from)
                 .collect(),
@@ -1340,10 +1353,17 @@ fn change_lists(json: Option<&Json>) -> Vec<(PathBuf, Vec<ChangeList>)> {
 fn change_lists_json(repos: &[(PathBuf, Vec<ChangeList>)]) -> Json {
     let path = |p: &PathBuf| Json::String(p.to_string_lossy().into_owned());
     let list = |list: &ChangeList| {
-        Json::object(vec![
+        let mut fields = vec![
             ("name", Json::String(list.name.clone())),
             ("files", Json::Array(list.files.iter().map(path).collect())),
-        ])
+        ];
+        if let Some(paths) = &list.keep_in_default {
+            fields.push((
+                "keepInDefault",
+                Json::Array(paths.iter().map(path).collect()),
+            ));
+        }
+        Json::object(fields)
     };
     let repo = |(repo, lists): &(PathBuf, Vec<ChangeList>)| {
         Json::object(vec![

@@ -622,6 +622,8 @@ pub enum MenuCommand {
     CommitMoveToList(Option<u8>),
     /// 新建更改列表并把文件移进去。
     CommitNewList,
+    /// 将之后新出现的改动归入这个列表。
+    CommitActivateList,
     /// 重命名这个自定义更改列表。
     CommitRenameList,
     /// 删除这个自定义更改列表，里面的文件回到「更改」。
@@ -947,6 +949,7 @@ impl MenuCommand {
             MenuCommand::CommitMoveToList(None) => t!("git-commit-group-changes"),
             MenuCommand::CommitMoveToList(Some(_)) => "",
             MenuCommand::CommitNewList => t!("menu-commit-new-list"),
+            MenuCommand::CommitActivateList => t!("menu-commit-activate-list"),
             MenuCommand::CommitRenameList => t!("menu-commit-rename-list"),
             MenuCommand::CommitDeleteList => t!("menu-commit-delete-list"),
             MenuCommand::CommitExpandAll => t!("menu-commit-expand-all"),
@@ -1417,8 +1420,8 @@ pub enum MenuTarget {
     TerminalShells,
     /// 提交视图改动列表里的一个文件。
     CommitFile(PathBuf),
-    /// 提交视图改动列表里一个自定义更改列表的标题行。
-    CommitList(u8),
+    /// 列表标题：捕获仓库和名称，刷新或换仓库不会让操作误落在同一索引的另一列表上。
+    CommitList(PathBuf, Option<String>),
     /// 提交视图中一个仓库的标题行（含「没有更改的仓库」下的各行）：该仓库的根目录。
     Repository(PathBuf),
     /// 推送对话框的远程。
