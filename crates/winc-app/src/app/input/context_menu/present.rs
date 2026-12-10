@@ -985,6 +985,9 @@ impl App {
                 let actions = self.log_commit_actions(oid, in_log);
                 log_commit_menu(actions, &self.current_branch_label(), branches, &tags)
             }
+            MenuTarget::TaskBase(root) => (0..=self.task_bases(root).len())
+                .map(|i| MenuEntry::Item(MenuCommand::TaskBase(i), true))
+                .collect(),
             MenuTarget::TaskChanges(..) => vec![
                 MenuEntry::Item(MenuCommand::TaskCopyPatch, true),
                 MenuEntry::Item(MenuCommand::TaskSavePatch, true),

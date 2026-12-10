@@ -507,6 +507,8 @@ pub enum MenuCommand {
     StatusPlace(usize),
     /// 推送对话框的远程：远程列表里第几个。
     FormRemote(usize),
+    /// 任务视图的基线菜单：0 是自动判断，`i + 1` 是可选的分支里第 `i` 个。
+    TaskBase(usize),
     /// 日志的作者筛选：0 是全部作者，`i + 1` 是作者菜单里第 `i` 个作者。
     LogAuthor(usize),
     /// 日志列表显示、隐藏一列。
@@ -1010,6 +1012,8 @@ impl MenuCommand {
             },
             MenuCommand::GitStashOp(op, _) => op.label(),
             MenuCommand::GitDropAllStashes => t!("git-stash-drop-all"),
+            MenuCommand::TaskBase(0) => t!("tasks-base-auto"),
+            MenuCommand::TaskBase(_) => "",
             MenuCommand::LogAuthor(0) => t!("menu-log-all-authors"),
             MenuCommand::LogSince(0) => t!("menu-log-all-dates"),
             MenuCommand::LogPath(0) => t!("menu-log-all-paths"),
@@ -1452,6 +1456,8 @@ pub enum MenuTarget {
     LogFile(usize, PathBuf),
     /// 任务视图里一个项目（工作树的目录）的改动；带文件时只是其中的一个文件。
     TaskChanges(PathBuf, Option<PathBuf>),
+    /// 任务视图里一个项目的基线名字：工作树的目录。
+    TaskBase(PathBuf),
     /// 终端标签栏上的一个标签（编号）。
     TerminalTab(u16),
     /// 右键点着的终端编号和命令块编号，菜单打开后不随当前焦点改变。

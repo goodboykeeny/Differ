@@ -178,6 +178,14 @@ impl App {
             MenuCommand::CommitMessage(_) | MenuCommand::CommitCoAuthor(_) => self
                 .compose_menu_label(command)
                 .unwrap_or_else(|| MenuLabel::plain("")),
+            MenuCommand::TaskBase(i @ 1..) => {
+                let root = match self.overlays.context_menu.as_ref().map(|m| &m.target) {
+                    Some(MenuTarget::TaskBase(root)) => Some(root),
+                    _ => None,
+                };
+                let bases = root.map_or(&[][..], |root| self.task_bases(root));
+                MenuLabel::plain(bases.get(i - 1).map_or("", String::as_str))
+            }
             MenuCommand::FormRemote(i) => {
                 MenuLabel::plain(self.git.remotes.get(i).map_or("", String::as_str))
             }

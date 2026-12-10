@@ -131,6 +131,10 @@ pub struct State {
     ///
     /// 在提交按钮的菜单中逐个仓库打开；所有窗口共用，下次启动沿用。
     pub sign_off_repos: Vec<PathBuf>,
+    /// 任务视图里用户为各工作树指定的基线分支：（工作树的目录，分支名）。
+    ///
+    /// 没有指定（自动判断）的不记；所有窗口共用，下次启动沿用。
+    pub task_bases: Vec<(PathBuf, String)>,
     /// 各仓库提交视图里自定义的更改列表：（仓库的根目录，它的各个列表）。
     ///
     /// 没有列表的仓库不记；所有窗口共用，下次启动沿用。
@@ -582,6 +586,7 @@ impl State {
             }
         }
         state.change_lists = change_lists(root.get("changeLists"));
+        state.task_bases = chosen::read_chosen(root, "taskBases");
         for path in paths(root.get("signOffRepos")) {
             if !state.sign_off_repos.contains(&path) {
                 state.sign_off_repos.push(path);
@@ -715,6 +720,9 @@ impl State {
                 "signOffRepos",
                 Json::Array(self.sign_off_repos.iter().map(path).collect()),
             ));
+        }
+        if let Some(bases) = chosen::chosen_json(&self.task_bases) {
+            fields.push(("taskBases", bases));
         }
         if !self.change_lists.is_empty() {
             fields.push(("changeLists", change_lists_json(&self.change_lists)));

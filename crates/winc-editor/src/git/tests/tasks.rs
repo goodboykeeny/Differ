@@ -65,7 +65,7 @@ fn worktrees_on_the_same_branch_form_one_task_with_both_ranges() {
     std::fs::write(core.join("a.txt"), "one\ntwo\nthree\n").unwrap();
     std::fs::write(core.join("new.txt"), "new\n").unwrap();
     let all = git
-        .task_changes(&core, TaskRange::Branch, &rules, &cancel)
+        .task_changes(&core, TaskRange::Branch, None, &rules, &cancel)
         .unwrap();
     assert_eq!(all.base_name, "master");
     let seen: Vec<_> = all.files.iter().map(|f| (&f.path, f.change)).collect();
@@ -78,18 +78,18 @@ fn worktrees_on_the_same_branch_form_one_task_with_both_ranges() {
     );
     assert_eq!(all.files[0].lines, Some((2, 0)));
     let dirty = git
-        .task_changes(&core, TaskRange::Uncommitted, &rules, &cancel)
+        .task_changes(&core, TaskRange::Uncommitted, None, &rules, &cancel)
         .unwrap();
     assert_eq!(dirty.files.len(), 2);
     assert_eq!(dirty.files[0].lines, Some((1, 0)));
 
     // 没有未提交的改动：相对基线仍有已提交的那处修改。
     let all = git
-        .task_changes(&ui, TaskRange::Branch, &rules, &cancel)
+        .task_changes(&ui, TaskRange::Branch, None, &rules, &cancel)
         .unwrap();
     assert_eq!(all.files.len(), 1);
     let dirty = git
-        .task_changes(&ui, TaskRange::Uncommitted, &rules, &cancel)
+        .task_changes(&ui, TaskRange::Uncommitted, None, &rules, &cancel)
         .unwrap();
     assert!(dirty.files.is_empty());
 }
@@ -117,7 +117,7 @@ fn fixed(git: &Git, tree: &Path) -> (String, Vec<String>) {
     git_at(tree, &["commit", "-q", "-am", "fix"]);
     let (rules, cancel) = (TaskRules::default(), Cancel::default());
     let changes = git
-        .task_changes(tree, TaskRange::Branch, &rules, &cancel)
+        .task_changes(tree, TaskRange::Branch, None, &rules, &cancel)
         .unwrap();
     let paths = changes
         .files
@@ -319,7 +319,7 @@ fn a_task_patch_applies_to_another_worktree_with_untracked_and_renamed_files() {
     let (rules, cancel) = (TaskRules::default(), Cancel::default());
 
     // 整个项目：已提交、未提交、未跟踪的改动都在，能应用到基线上。
-    let changes = (git.task_changes(&tree, TaskRange::Branch, &rules, &cancel)).unwrap();
+    let changes = (git.task_changes(&tree, TaskRange::Branch, None, &rules, &cancel)).unwrap();
     let base = changes.base.as_deref();
     let patch = (git.task_patch(&tree, base, &changes.files, true, &cancel)).unwrap();
     let main = root.join("core");
@@ -352,7 +352,7 @@ fn a_task_patch_applies_to_another_worktree_with_untracked_and_renamed_files() {
     assert_eq!(one("c [1].txt").matches("diff --git").count(), 1);
 
     // 只看未提交的改动：补丁里没有已提交的那一处。
-    let changes = (git.task_changes(&tree, TaskRange::Uncommitted, &rules, &cancel)).unwrap();
+    let changes = (git.task_changes(&tree, TaskRange::Uncommitted, None, &rules, &cancel)).unwrap();
     let base = changes.base.as_deref();
     let patch = (git.task_patch(&tree, base, &changes.files, true, &cancel)).unwrap();
     let patch = String::from_utf8_lossy(&patch);
@@ -363,4 +363,200 @@ fn a_task_patch_applies_to_another_worktree_with_untracked_and_renamed_files() {
     assert!(patch.contains("rename from b.txt"), "{patch}");
 
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 建一个任务：从 `4.2.0` 分出 `task-9`，我提交一处；别人往 `4.3.0` 提交、改了同一个文件的
+/// 另一处，任务分支合并 `4.3.0`；我再提交一处。返回任务的工作树。
+fn merged_task(root: &Path) -> PathBuf {
+    let main = root.join("core");
+    std::fs::create_dir_all(&main).unwrap();
+    git_at(&main, &["init", "-q", "-b", "4.2.0"]);
+    std::fs::write(main.join("a.txt"), "1\n2\n3\n4\n5\n6\n7\n8\n").unwrap();
+    std::fs::write(main.join("other.txt"), "x\n").unwrap();
+    git_at(&main, &["add", "a.txt", "other.txt"]);
+    git_at(&main, &["commit", "-q", "-m", "base"]);
+    let tree = root.join(".worktrees").join("task-9-core");
+    let path = tree.to_string_lossy().into_owned();
+    git_at(
+        &main,
+        &["worktree", "add", "-q", "-b", "task-9", &path, "4.2.0"],
+    );
+    std::fs::write(tree.join("a.txt"), "1\nmine\n3\n4\n5\n6\n7\n8\n").unwrap();
+    std::fs::write(tree.join("mine.txt"), "new\n").unwrap();
+    git_at(&tree, &["add", "a.txt", "mine.txt"]);
+    git_at(&tree, &["commit", "-q", "-m", "mine 1"]);
+    git_at(&main, &["checkout", "-q", "-b", "4.3.0"]);
+    std::fs::write(main.join("a.txt"), "1\n2\n3\n4\n5\n6\ntheirs\n8\n").unwrap();
+    std::fs::write(main.join("other.txt"), "y\n").unwrap();
+    let other = ["commit", "-q", "--author=o <o@o>", "-am", "theirs"];
+    git_at(&main, &other);
+    git_at(&tree, &["merge", "-q", "4.3.0", "-m", "merge"]);
+    let merged = "1\nmine\n3\nmine too\n5\n6\ntheirs\n8\n";
+    std::fs::write(tree.join("a.txt"), merged).unwrap();
+    git_at(&tree, &["commit", "-q", "-am", "mine 2"]);
+    tree
+}
+
+fn names(changes: &TaskChanges) -> Vec<String> {
+    let name = |f: &CommitFile| f.path.file_name().unwrap().to_string_lossy().into_owned();
+    changes.files.iter().map(name).collect()
+}
+
+#[test]
+fn my_commits_leave_out_merged_changes_and_survive_merging_into_a_release() {
+    let Some(git) = real_git() else {
+        return;
+    };
+    let root = crate::test_util::scratch("task-mine");
+    let tree = merged_task(&root);
+    let (rules, cancel) = (TaskRules::default(), Cancel::default());
+
+    // 全部改动相对 `4.2.0`：别人提交到 `4.3.0` 的文件也在里面。
+    let all = (git.task_changes(&tree, TaskRange::Branch, None, &rules, &cancel)).unwrap();
+    assert_eq!(all.base_name, "4.2.0");
+    assert_eq!(names(&all), ["a.txt", "mine.txt", "other.txt"]);
+    assert!(all.bases.contains(&"4.3.0".to_owned()), "{:?}", all.bases);
+    assert!(!all.bases.contains(&"task-9".to_owned()));
+
+    // 换成相对 `4.3.0`：只剩任务自己的改动；不存在的分支不算数。
+    let chosen = Some("4.3.0");
+    let newer = (git.task_changes(&tree, TaskRange::Branch, chosen, &rules, &cancel)).unwrap();
+    assert_eq!(newer.base_name, "4.3.0");
+    assert_eq!(names(&newer), ["a.txt", "mine.txt"]);
+    let gone = Some("4.9.9");
+    let gone = (git.task_changes(&tree, TaskRange::Branch, gone, &rules, &cancel)).unwrap();
+    assert_eq!(gone.base_name, "4.2.0");
+
+    // 只看我的提交：两个提交，别人的那一行不算。
+    let mine_only = |git: &Git| {
+        let mine = (git.task_changes(&tree, TaskRange::Mine, None, &rules, &cancel)).unwrap();
+        assert!(mine.synthetic);
+        assert_eq!(names(&mine), ["a.txt", "mine.txt"]);
+        let a = mine
+            .files
+            .iter()
+            .find(|f| f.path.ends_with("a.txt"))
+            .unwrap();
+        assert_eq!(a.lines, Some((2, 2)));
+        let base = mine.base.as_deref().unwrap();
+        let old = git.content_at(&tree, base, &a.path, &cancel).unwrap();
+        assert_eq!(old.unwrap(), b"1\n2\n3\n4\n5\n6\ntheirs\n8\n");
+        let patch =
+            (git.task_patch(&tree, mine.base.as_deref(), &mine.files, true, &cancel)).unwrap();
+        let patch = String::from_utf8_lossy(&patch).into_owned();
+        assert!(
+            patch.contains("+mine too") && !patch.contains("+theirs"),
+            "{patch}"
+        );
+        assert!(!patch.contains("other.txt"), "{patch}");
+    };
+    mine_only(&git);
+
+    // 任务合进 `4.3.0`，别人接着改了我改过的一行，任务分支再跟上去：我的改动还在，那一行算别人的。
+    let main = root.join("core");
+    git_at(&main, &["merge", "-q", "task-9", "-m", "merge task"]);
+    let later = "1\nmine\n3\ntheirs now\n5\n6\ntheirs\n8\n";
+    std::fs::write(main.join("a.txt"), later).unwrap();
+    let other = ["commit", "-q", "--author=o <o@o>", "-am", "theirs 2"];
+    git_at(&main, &other);
+    git_at(&tree, &["merge", "-q", "4.3.0", "-m", "merge again"]);
+    let mine = (git.task_changes(&tree, TaskRange::Mine, None, &rules, &cancel)).unwrap();
+    assert_eq!(names(&mine), ["a.txt", "mine.txt"]);
+    let a = mine
+        .files
+        .iter()
+        .find(|f| f.path.ends_with("a.txt"))
+        .unwrap();
+    assert_eq!(a.lines, Some((1, 1)));
+
+    // 未提交的改动也算我的。
+    std::fs::write(tree.join("draft.txt"), "draft\n").unwrap();
+    let mine = (git.task_changes(&tree, TaskRange::Mine, None, &rules, &cancel)).unwrap();
+    assert_eq!(names(&mine), ["a.txt", "draft.txt", "mine.txt"]);
+}
+
+#[test]
+fn my_commits_count_pushed_commits_in_a_clone_and_need_a_trusted_config() {
+    let Some(git) = real_git() else {
+        return;
+    };
+    let root = crate::test_util::scratch("task-mine-clone");
+    merged_task(&root);
+    let rules = TaskRules {
+        baselines: vec!["4.*".to_owned()],
+    };
+    let cancel = Cancel::default();
+
+    // 克隆后签出远程的任务分支：分支的起点是远程的同名分支，不算分叉点，改按基线分支找；
+    // 已经推上去的提交仍算我的。
+    let clone = root.join("clone");
+    let from = root.join("core").to_string_lossy().into_owned();
+    git_at(&root, &["clone", "-q", &from, "clone"]);
+    git_at(&clone, &["checkout", "-q", "task-9"]);
+    let clone = winc_config::files::canonicalize(&clone).unwrap();
+    let mine = (git.task_changes(&clone, TaskRange::Mine, None, &rules, &cancel)).unwrap();
+    assert_eq!(names(&mine), ["a.txt", "mine.txt"]);
+
+    // 仓库的配置里有合并驱动：信任之前不做撤销提交用的合并，其他范围照常。
+    git_at(&clone, &["config", "merge.x.driver", "false"]);
+    git.inspect(&clone).unwrap();
+    assert!(
+        git.task_changes(&clone, TaskRange::Mine, None, &rules, &cancel)
+            .is_err()
+    );
+    assert!(
+        git.task_changes(&clone, TaskRange::Branch, None, &rules, &cancel)
+            .is_ok()
+    );
+
+    // 没有我的提交要撤销时不做合并，未提交的改动照常列出。
+    git_at(&clone, &["checkout", "-q", "-b", "task-10", "4.3.0"]);
+    std::fs::write(clone.join("draft.txt"), "draft\n").unwrap();
+    let mine = (git.task_changes(&clone, TaskRange::Mine, None, &rules, &cancel)).unwrap();
+    assert_eq!(names(&mine), ["draft.txt"]);
+
+    // 从带前缀的本地分支建的同名分支：起点仍是分叉点，那个分支后来追上任务也不影响。
+    git_at(&clone, &["config", "--unset", "merge.x.driver"]);
+    git.inspect(&clone).unwrap();
+    git_at(
+        &clone,
+        &["checkout", "-q", "-b", "feature/task-11", "4.3.0"],
+    );
+    git_at(
+        &clone,
+        &["checkout", "-q", "-b", "task-11", "feature/task-11"],
+    );
+    git_at(&clone, &["add", "draft.txt"]);
+    git_at(&clone, &["commit", "-q", "-m", "draft"]);
+    git_at(&clone, &["branch", "-f", "feature/task-11", "task-11"]);
+    let mine = (git.task_changes(&clone, TaskRange::Mine, None, &rules, &cancel)).unwrap();
+    assert_eq!(names(&mine), ["draft.txt"]);
+    assert!(
+        mine.synthetic && mine.base_name.contains('1'),
+        "{}",
+        mine.base_name
+    );
+}
+
+#[test]
+fn old_gits_revert_a_commit_in_a_scratch_index() {
+    let Some(git) = real_git() else {
+        return;
+    };
+    let root = crate::test_util::scratch("task-mine-index");
+    let tree = merged_task(&root);
+    let cancel = Cancel::default();
+    let before = std::fs::read(tree.join("a.txt")).unwrap();
+    let reverted = git
+        .revert_in_index(&tree, "HEAD^{tree}", "HEAD", &cancel)
+        .unwrap();
+    let path = tree.join("a.txt");
+    let old = git.content_at(&tree, &reverted, &path, &cancel).unwrap();
+    assert_eq!(old.unwrap(), b"1\nmine\n3\n4\n5\n6\ntheirs\n8\n");
+    // 工作区和暂存区没有动。
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    let mut status = Command::new("git");
+    status.arg("-C").arg(&tree).args(["status", "--porcelain"]);
+    let status = status.output().unwrap();
+    assert!(status.stdout.is_empty());
 }

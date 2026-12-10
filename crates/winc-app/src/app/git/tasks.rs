@@ -28,6 +28,8 @@ pub enum TaskTarget {
     Project(usize),
     /// 一个项目里的一个文件。
     File(usize, usize),
+    /// 一个项目标题行里的基线名字：换一个基线分支。
+    Base(usize),
 }
 
 /// 选中的任务在一个项目里的改动。
@@ -41,6 +43,10 @@ pub(crate) struct ProjectChanges {
     pub base: Option<String>,
     /// 左侧版本的来历：基线分支的名字或 `HEAD`。
     pub base_name: String,
+    /// 左侧是否为撤掉我的提交后算出来的树，不是提交。
+    pub synthetic: bool,
+    /// 可以选作基线的分支；不能换基线时为空。
+    pub bases: Vec<String>,
     /// 有改动的文件。
     pub files: Vec<CommitFile>,
     /// 读取失败的原因。
@@ -321,6 +327,14 @@ impl App {
                 }
             }
             TaskTarget::File(p, f) => self.open_task_file(p, f),
+            TaskTarget::Base(p) => {
+                use crate::app::input::context_menu::{MenuTarget, menu_below};
+                let rect = (self.hits.tasks.iter()).find(|(_, t)| *t == target);
+                let at = rect.map_or((0.0, 0.0), |(rect, _)| menu_below(*rect));
+                if let Some(project) = self.tasks.changes.get(p) {
+                    self.open_context_menu(MenuTarget::TaskBase(project.root.clone()), at);
+                }
+            }
         }
         self.request_redraw();
     }
@@ -337,6 +351,32 @@ impl App {
         self.load_task_changes();
     }
 
+    /// 基线菜单里的各个分支：工作树 `root` 可以选的基线。
+    pub(in crate::app) fn task_bases(&self, root: &Path) -> &[String] {
+        let project = self.tasks.changes.iter().find(|c| c.root == root);
+        project.map_or(&[], |project| project.bases.as_slice())
+    }
+
+    /// 用户为工作树 `root` 指定的基线分支；自动判断时为 `None`。
+    pub(in crate::app) fn task_base_chosen(&self, root: &Path) -> Option<&str> {
+        let chosen = self.state.task_bases.iter().find(|(tree, _)| tree == root);
+        chosen.map(|(_, name)| name.as_str())
+    }
+
+    /// 把工作树 `root` 的基线换成 `base`（`None` 是自动判断），记下来并重新读取改动。
+    pub(in crate::app) fn choose_task_base(&mut self, root: &Path, base: Option<String>) {
+        if self.task_base_chosen(root) == base.as_deref() {
+            return;
+        }
+        let root = root.to_path_buf();
+        self.update_state(move |state| {
+            state.task_bases.retain(|(tree, _)| *tree != root);
+            state.task_bases.extend(base.map(|base| (root, base)));
+        });
+        self.reload_task_changes();
+        self.request_redraw();
+    }
+
     /// 在后台读取选中的任务在各项目里的改动。
     fn load_task_changes(&mut self) {
         let Some(name) = self.tasks.selected.clone() else {
@@ -346,16 +386,28 @@ impl App {
             return;
         };
         let (range, rules) = (self.tasks.range, self.task_rules());
+        let chosen = self.state.task_bases.clone();
+        // 任务的工作树不一定当过活动仓库：上次信任过的配置在这里认回来。
+        let trusted: Vec<(PathBuf, u64)> = (task.projects.iter())
+            .filter_map(|p| Some((p.root.clone(), self.state.trusted_repo(&p.root)?)))
+            .collect();
         self.tasks.changes_request += 1;
         self.tasks.loading = true;
         let request = self.tasks.changes_request;
         let sender = self.tasks.results.0.clone();
         self.spawn_git(UserEvent::Tasks, move |tool| {
             let cancel = Cancel::default();
+            if let Ok(git) = &tool {
+                for (root, fingerprint) in &trusted {
+                    git.trust(root, *fingerprint);
+                }
+            }
             let changes = (task.projects.iter())
                 .map(|project| {
+                    let chosen = chosen.iter().find(|(tree, _)| *tree == project.root);
+                    let chosen = chosen.map(|(_, name)| name.as_str());
                     let read = match &tool {
-                        Ok(git) => git.task_changes(&project.root, range, &rules, &cancel),
+                        Ok(git) => git.task_changes(&project.root, range, chosen, &rules, &cancel),
                         Err(e) => Err(unusable(e)),
                     };
                     let (changes, error) = match read {
@@ -367,6 +419,8 @@ impl App {
                         root: project.root.clone(),
                         base: changes.base,
                         base_name: changes.base_name,
+                        synthetic: changes.synthetic,
+                        bases: changes.bases,
                         files: changes.files,
                         error,
                     }
@@ -385,7 +439,7 @@ impl App {
             return;
         };
         let (root, base) = (project.root.clone(), project.base.clone());
-        let base_name = project.base_name.clone();
+        let (base_name, synthetic) = (project.base_name.clone(), project.synthetic);
         let name = winc_editor::display_name(&file.path);
         let title = format!("{name} · {}", project.name);
         self.tasks.diff_request += 1;
@@ -393,7 +447,12 @@ impl App {
         let sender = self.tasks.results.0.clone();
         self.spawn_git(UserEvent::Tasks, move |tool| {
             let view = match tool {
-                Ok(git) => task_diff(&git, &root, base.as_deref(), &base_name, &file).map(Box::new),
+                Ok(git) => {
+                    let base = base
+                        .as_deref()
+                        .map(|rev| (rev, base_name.as_str(), synthetic));
+                    task_diff(&git, &root, base, &file).map(Box::new)
+                }
                 Err(e) => Err(unusable(&e)),
             };
             let _ = sender.send(TaskLoaded::Diff {
@@ -416,7 +475,7 @@ impl App {
         }
         let hit = (self.hits.tasks.iter()).find(|(rect, _)| rect.contains(x, y))?;
         let (p, f) = match hit.1 {
-            TaskTarget::Project(p) => (p, None),
+            TaskTarget::Project(p) | TaskTarget::Base(p) => (p, None),
             TaskTarget::File(p, f) => (p, Some(f)),
             _ => return None,
         };
@@ -669,13 +728,17 @@ impl App {
 }
 
 /// 在后台准备任务里一个文件的差异：左侧是 `base` 中的版本，右侧是工作区里的文件。
+///
+/// `base` 是左侧的版本、它的来历，以及它是否为算出来的树（不是提交，不能逐行追溯）。
 fn task_diff(
     git: &Git,
     root: &Path,
-    base: Option<&str>,
-    base_name: &str,
+    base: Option<(&str, &str, bool)>,
     file: &CommitFile,
 ) -> Result<DiffView, String> {
+    let synthetic = base.is_some_and(|(.., synthetic)| synthetic);
+    let base_name = base.map_or("", |(_, name, _)| name);
+    let base = base.map(|(rev, ..)| rev);
     let name = winc_editor::display_name(&file.path).into_owned();
     let text = |bytes: Vec<u8>| -> Result<String, String> {
         if bytes.len() as u64 > LARGE_FILE {
@@ -701,13 +764,14 @@ fn task_diff(
     };
     let language = winc_syntax::detect(&name);
     let old_title = match base {
+        Some(_) if synthetic => base_name.to_owned(),
         Some(rev) if base_name != "HEAD" => format!("{base_name} ({})", log::short(rev)),
         Some(rev) => format!("HEAD ({})", log::short(rev)),
         None => t!("git-diff-side-before-root").to_owned(),
     };
     let mut old_side = DiffSide::new(old_title, old.as_deref().unwrap_or(""), None, language)
         .with_missing(base.is_some() && old.is_none());
-    if let Some(rev) = base {
+    if let Some(rev) = base.filter(|_| !synthetic) {
         old_side = old_side.with_blame(BlameSource {
             root: root.to_path_buf(),
             path: old_path,

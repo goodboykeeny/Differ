@@ -72,6 +72,18 @@ impl App {
                 MenuCommand::TaskSavePatch => self.make_task_patch(&root, file.as_deref(), true),
                 _ => {}
             },
+            MenuTarget::TaskBase(root) => {
+                if let MenuCommand::TaskBase(i) = command {
+                    let base = match i.checked_sub(1) {
+                        None => None,
+                        Some(i) => match self.task_bases(&root).get(i) {
+                            Some(base) => Some(base.clone()),
+                            None => return,
+                        },
+                    };
+                    self.choose_task_base(&root, base);
+                }
+            }
             MenuTarget::SearchResult(path, m) => self.run_search_result_command(command, path, m),
             // 分支、储藏的下标按弹出菜单时的列表解释：菜单打开期间状态刷新后，
             // 最新列表中相同下标的项可能是另一个分支。
