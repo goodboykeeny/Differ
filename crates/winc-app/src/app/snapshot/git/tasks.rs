@@ -43,6 +43,7 @@ fn a_task_lists_every_project_and_steps_across_them() {
     if git_unusable(&app) {
         return;
     }
+    git_in(&dir.join("core"), &["branch", "next"]);
     app.show_tasks();
     paint(&mut app);
     let names = |app: &App| -> Vec<String> {
@@ -158,6 +159,48 @@ fn a_task_lists_every_project_and_steps_across_them() {
     app.on_picked(pick(), Some(saved.clone()));
     assert_eq!(std::fs::read_to_string(&saved).unwrap(), one);
     std::fs::remove_file(&saved).unwrap();
+
+    // 点项目行里的基线名字：菜单里是自动判断和各个分支，选一个后改动相对它计算并记下来。
+    paint(&mut app);
+    assert_eq!(app.tasks.changes[0].base_name, "master");
+    let (x, y) = at(&app, TaskTarget::Base(0));
+    assert_eq!(app.hover_at(x, y), Hover::Tasks(TaskTarget::Base(0)));
+    app.press_task(TaskTarget::Base(0));
+    let menu = app.overlays.context_menu.as_ref().unwrap();
+    assert_eq!(menu.target, MenuTarget::TaskBase(tree.clone()));
+    let next = app.tasks.changes[0].bases.iter().position(|b| b == "next");
+    let next = MenuCommand::TaskBase(next.unwrap() + 1);
+    assert_eq!(app.menu_label(next).title, "next");
+    assert!(app.menu_checked(MenuCommand::TaskBase(0)));
+    paint(&mut app);
+    app.run_menu_command(next);
+    app.poll_tasks();
+    assert_eq!(app.tasks.changes[0].base_name, "next");
+    assert_eq!(app.tasks.changes[1].base_name, "master");
+    assert_eq!(app.state.task_bases, [(tree.clone(), "next".to_owned())]);
+    app.press_task(TaskTarget::Base(0));
+    assert!(app.menu_checked(next) && !app.menu_checked(MenuCommand::TaskBase(0)));
+    app.run_menu_command(MenuCommand::TaskBase(0));
+    app.poll_tasks();
+    assert_eq!(app.tasks.changes[0].base_name, "master");
+    assert!(app.state.task_bases.is_empty());
+
+    // 只看我的提交：左侧是算出来的树，没有可换的基线；没提交的新文件算我的。
+    app.press_task(TaskTarget::Range(TaskRange::Mine));
+    assert!(
+        app.tasks
+            .changes
+            .iter()
+            .all(|p| p.synthetic && p.bases.is_empty())
+    );
+    assert!(
+        files(&app)
+            .iter()
+            .all(|(_, f)| f.contains(&"new.txt".to_owned()))
+    );
+    paint(&mut app);
+    assert!(!(app.hits.tasks.iter()).any(|(_, t)| matches!(t, TaskTarget::Base(_))));
+    app.press_task(TaskTarget::Range(TaskRange::Branch));
 
     // 只看未提交的改动：每个项目只剩没有提交的新文件，仍在同一个标签里。
     app.press_task(TaskTarget::Range(TaskRange::Uncommitted));

@@ -110,6 +110,19 @@ impl App {
         }
         // 日志的作者筛选：现在用着的那一项。
         let query = self.log_view().map(|v| &v.query);
+        if let MenuCommand::TaskBase(i) = command {
+            let root = match self.overlays.context_menu.as_ref().map(|m| &m.target) {
+                Some(MenuTarget::TaskBase(root)) => root,
+                _ => return Some(false),
+            };
+            let chosen = self.task_base_chosen(root);
+            return Some(match i.checked_sub(1) {
+                None => chosen.is_none(),
+                Some(i) => {
+                    chosen.is_some() && chosen == self.task_bases(root).get(i).map(String::as_str)
+                }
+            });
+        }
         if let MenuCommand::FormRemote(i) = command {
             return Some(self.form_remote_chosen(i));
         }

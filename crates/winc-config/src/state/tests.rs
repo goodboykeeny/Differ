@@ -247,6 +247,7 @@ fn sample() -> State {
         commit_reformat: true,
         commit_fix: true,
         sign_off_repos: vec![PathBuf::from("/a/项目")],
+        task_bases: vec![(PathBuf::from("/a/项目"), "origin/next".into())],
         change_lists: vec![(
             PathBuf::from("/a/项目"),
             vec![ChangeList {

@@ -11,6 +11,9 @@ use super::*;
 /// 最多拿多少个基线分支与任务分支求合并基（个）：每个候选要运行两次 `git`。
 const BASE_CANDIDATES: usize = 24;
 
+/// 最多列出多少个可以选作基线的分支（个）：它们排在一个菜单里。
+const BASE_CHOICES: usize = 40;
+
 /// `git checkout -b` 在分支的日志和 `HEAD` 的日志里各记一条，两条的时刻最多相差多少（秒）。
 const CREATED_WITHIN: u64 = 2;
 
@@ -85,6 +88,8 @@ pub enum TaskRange {
     /// 任务分支相对基线的全部改动：与基线分支的合并基到工作区，含已提交和未提交的改动。
     #[default]
     Branch,
+    /// 只看我在任务分支上的提交和未提交的改动：合并带进来的、别人提交的内容不算。
+    Mine,
     /// 只看未提交的改动：`HEAD` 到工作区。
     Uncommitted,
 }
@@ -92,10 +97,15 @@ pub enum TaskRange {
 /// 一个工作树在某个范围内的改动。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TaskChanges {
-    /// 左侧的版本（提交号）；仓库还没有提交时为 `None`，左侧为空。
+    /// 左侧的版本（提交号，只看我的提交时是一棵树）；仓库还没有提交时为 `None`，左侧为空。
     pub base: Option<String>,
-    /// 左侧版本的来历：基线分支的名字，只看未提交的改动时为 `HEAD`。
+    /// 左侧版本的来历：基线分支的名字，只看未提交的改动时为 `HEAD`，只看我的提交时是算进来
+    /// 的提交数。
     pub base_name: String,
+    /// 左侧是否为撤掉我的提交后算出来的树：它不是提交，不能逐行追溯。
+    pub synthetic: bool,
+    /// 可以选作基线的分支（显示用的名字），只在相对基线时列出。
+    pub bases: Vec<String>,
     /// 有改动的文件，按路径排序；右侧是工作区里的文件。
     pub files: Vec<CommitFile>,
 }
@@ -170,6 +180,12 @@ impl Git {
     /// 相对基线时左侧是 `HEAD` 与任务分支的来源的合并基：来源是建分支时的起点分支，查不到时是
     /// 最近的基线分支，再退回上游分支、`HEAD`。未跟踪的文件算新增。
     ///
+    /// `chosen` 是用户指定的基线分支（[`TaskChanges::bases`] 里的名字）：相对基线时用它代替查到
+    /// 的来源，这个分支已经不在时仍按查到的来。
+    ///
+    /// 只看我的提交时，左侧是从 `HEAD` 里逐个撤掉我的提交之后的树，
+    /// 与基线分支无关：任务分支合并过别的分支、已经合进别的分支时结果不变。
+    ///
     /// # Errors
     ///
     /// `git` 运行失败时返回原因。
@@ -177,17 +193,53 @@ impl Git {
         &self,
         root: &Path,
         range: TaskRange,
+        chosen: Option<&str>,
         rules: &TaskRules,
         cancel: &Cancel,
     ) -> Result<TaskChanges, String> {
         let head = self.rev(root, "HEAD", cancel);
+        let (mut synthetic, mut bases) = (false, Vec::new());
         let (base, base_name) = match (range, head) {
             (_, None) => (None, String::new()),
             (TaskRange::Uncommitted, Some(head)) => (Some(head), "HEAD".to_owned()),
-            (TaskRange::Branch, Some(head)) => match self.task_base(root, rules, cancel) {
-                Some((name, oid)) => (Some(oid), name),
-                None => (Some(head), "HEAD".to_owned()),
-            },
+            (TaskRange::Mine, Some(head)) => {
+                let (tree, count) = self.without_mine(root, &head, rules, cancel);
+                synthetic = true;
+                (Some(tree), winc_i18n::t!("tasks-my-commits", count = count))
+            }
+            (TaskRange::Branch, Some(head)) => {
+                let refs = self.branch_refs(root, true, cancel);
+                let remotes = self.remotes(root, cancel).unwrap_or_default();
+                let branch = head_branch(root);
+                for full in &refs {
+                    if let Some((short, name)) = ref_names(full, &remotes)
+                        && short != "HEAD"
+                        && Some(short) != branch.as_deref()
+                        && !bases.iter().any(|b| b == name)
+                    {
+                        bases.push(name.to_owned());
+                    }
+                }
+                // 基线分支排在前面，各自保持原来的顺序：最近有提交的在前。
+                bases.sort_by_key(|name| {
+                    let short = (refs.iter())
+                        .filter_map(|full| ref_names(full, &remotes))
+                        .find(|(_, n)| n == name);
+                    !short.is_some_and(|(short, _)| rules.is_baseline(short))
+                });
+                bases.truncate(BASE_CHOICES);
+                let chosen = chosen
+                    .filter(|c| bases.iter().any(|b| b == c))
+                    .and_then(|c| {
+                        let full = (refs.iter())
+                            .find(|full| ref_names(full, &remotes).is_some_and(|(_, n)| n == c))?;
+                        Some((c.to_owned(), self.task_merge_base(root, full, cancel)?))
+                    });
+                match chosen.or_else(|| self.task_base(root, rules, cancel)) {
+                    Some((name, oid)) => (Some(oid), name),
+                    None => (Some(head), "HEAD".to_owned()),
+                }
+            }
         };
         let mut files = Vec::new();
         if let Some(base) = &base {
@@ -224,6 +276,8 @@ impl Git {
         Ok(TaskChanges {
             base,
             base_name,
+            synthetic,
+            bases,
             files,
         })
     }
@@ -301,16 +355,8 @@ impl Git {
         rules: &TaskRules,
         cancel: &Cancel,
     ) -> Option<(String, String)> {
-        let mut command = self.command(root);
-        command.args([
-            "for-each-ref",
-            "--format=%(refname)",
-            "refs/heads",
-            "refs/remotes",
-        ]);
-        let stdout = self.run(&mut command, STATUS_TIMEOUT, cancel).ok()?;
-        let text = String::from_utf8_lossy(&stdout);
-        let refs: Vec<&str> = text.lines().collect();
+        let refs = self.branch_refs(root, false, cancel);
+        let refs: Vec<&str> = refs.iter().map(String::as_str).collect();
         let remotes = self.remotes(root, cancel).unwrap_or_default();
         if let Some(branch) = head_branch(root) {
             let source = (self.created_from(root, &branch, cancel))
@@ -358,6 +404,150 @@ impl Git {
             }
         }
         best.map(|(_, name, oid)| (name, oid))
+    }
+
+    /// 本地分支和远程分支的完整引用名，`recent` 时最近有提交的在前，否则按名字；读不了时为空。
+    fn branch_refs(&self, root: &Path, recent: bool, cancel: &Cancel) -> Vec<String> {
+        let mut command = self.command(root);
+        command.args(["for-each-ref", "--format=%(refname)"]);
+        if recent {
+            command.arg("--sort=-committerdate");
+        }
+        command.args(["refs/heads", "refs/remotes"]);
+        let stdout = (self.run(&mut command, STATUS_TIMEOUT, cancel)).unwrap_or_default();
+        let text = String::from_utf8_lossy(&stdout);
+        text.lines().map(str::to_owned).collect()
+    }
+
+    /// 从提交 `head` 的树里逐个撤掉我在任务分支上的提交，返回撤完的树和撤掉的提交数。
+    ///
+    /// 我的提交：从建分支的起点（引用日志里记的，查不到时是与基线的合并基）到 `head`，沿第一
+    /// 父提交走，作者邮箱与我现在提交用的相同的非合并提交；没有设置邮箱时不看作者。合并带进来的提交
+    /// 在第二父提交一侧，不算。
+    ///
+    /// 撤销从新到旧逐个做三方合并，别人后来又改过的地方保持现状（算别人的）；撤不掉的提交跳过，
+    /// 不计数。
+    fn without_mine(
+        &self,
+        root: &Path,
+        head: &str,
+        rules: &TaskRules,
+        cancel: &Cancel,
+    ) -> (String, usize) {
+        let mut tree = format!("{head}^{{tree}}");
+        let created = head_branch(root).and_then(|branch| {
+            let log = self.reflog(root, &format!("refs/heads/{branch}"), cancel);
+            let (_, oid, subject) = log.last()?;
+            subject
+                .starts_with("branch: Created from ")
+                .then(|| oid.clone())
+        });
+        let fork = created.or_else(|| Some(self.task_base(root, rules, cancel)?.1));
+        let Some(fork) = fork else {
+            return (tree, 0);
+        };
+        let mut command = self.command(root);
+        // 形如 `名字 <邮箱> 时刻 时区`：就是现在提交会写下的作者。
+        command.args(["var", "GIT_AUTHOR_IDENT"]);
+        let ident = (self.run(&mut command, STATUS_TIMEOUT, cancel)).unwrap_or_default();
+        let ident = String::from_utf8_lossy(&ident);
+        let me = (ident.rsplit_once('>'))
+            .and_then(|(before, _)| Some(before.rsplit_once('<')?.1.to_lowercase()))
+            .unwrap_or_default();
+        let mut command = self.command(root);
+        command.args(["log", "--first-parent", "--no-merges", "--format=%H%x09%aE"]);
+        command.arg(format!("{fork}..{head}"));
+        let stdout = (self.run(&mut command, STATUS_TIMEOUT, cancel)).unwrap_or_default();
+        let text = String::from_utf8_lossy(&stdout);
+        let mine = text.lines().filter_map(|line| {
+            let (oid, email) = line.split_once('\t')?;
+            (me.is_empty() || email.to_lowercase() == me).then_some(oid)
+        });
+        let mut count = 0;
+        for oid in mine {
+            if let Some(next) = self.revert_in_tree(root, &tree, oid, cancel) {
+                tree = next;
+                count += 1;
+            }
+        }
+        (tree, count)
+    }
+
+    /// 在树 `tree` 上撤销提交 `oid`，返回撤完的树；不改动工作区和暂存区。撤不掉时为 `None`。
+    fn revert_in_tree(
+        &self,
+        root: &Path,
+        tree: &str,
+        oid: &str,
+        cancel: &Cancel,
+    ) -> Option<String> {
+        let mut command = self.command(root);
+        command.args(["merge-tree", "--write-tree", "-X", "ours"]);
+        command.arg(format!("--merge-base={oid}"));
+        command.arg(tree).arg(format!("{oid}^"));
+        command.stderr(Stdio::piped());
+        let output = process::run(&mut command, Vec::new(), STATUS_TIMEOUT, cancel).ok()?;
+        match output.status.code() {
+            Some(0) => {
+                let text = String::from_utf8_lossy(&output.stdout);
+                Some(text.lines().next()?.trim().to_owned())
+            }
+            // 有解决不了的冲突（一边改、一边删）。
+            Some(1) => None,
+            // 旧版本的 `git`（2.40 之前）不认识这些选项。
+            _ => self.revert_in_index(root, tree, oid, cancel),
+        }
+    }
+
+    /// 同 [`Git::revert_in_tree`]，给旧版本的 `git` 用：在一个临时的暂存区里反向应用提交的补丁。
+    /// 有冲突时整个提交撤不掉。
+    pub(super) fn revert_in_index(
+        &self,
+        root: &Path,
+        tree: &str,
+        oid: &str,
+        cancel: &Cancel,
+    ) -> Option<String> {
+        let mut command = self.command(root);
+        command.args(["rev-parse", "--git-path", "differ-task-index"]);
+        let stdout = self.run(&mut command, STATUS_TIMEOUT, cancel).ok()?;
+        let index = String::from_utf8_lossy(&stdout).trim().to_owned();
+        let at_index = |args: &[&str]| {
+            let mut command = self.command(root);
+            command.env("GIT_INDEX_FILE", &index).args(args);
+            command
+        };
+        self.run(&mut at_index(&["read-tree", tree]), STATUS_TIMEOUT, cancel)
+            .ok()?;
+        let mut command = self.command(root);
+        command.args([
+            "diff-tree",
+            "-p",
+            "--binary",
+            "--full-index",
+            "--no-renames",
+        ]);
+        command.args(["--no-color", "--no-ext-diff", "--no-textconv"]);
+        command.arg(format!("{oid}^")).arg(oid);
+        let patch = self.run(&mut command, STATUS_TIMEOUT, cancel).ok()?;
+        let mut command = at_index(&["apply", "--cached", "-R", "--3way", "-"]);
+        command.stderr(Stdio::piped());
+        let applied = process::run(&mut command, patch, STATUS_TIMEOUT, cancel)
+            .is_ok_and(|output| output.status.success());
+        let written = if applied {
+            self.run(&mut at_index(&["write-tree"]), STATUS_TIMEOUT, cancel)
+                .ok()
+        } else {
+            None
+        };
+        // 路径可能在远端主机上，由 `git` 自己清空，不直接删文件。
+        let _ = self.run(
+            &mut at_index(&["read-tree", "--empty"]),
+            STATUS_TIMEOUT,
+            cancel,
+        );
+        let written = String::from_utf8_lossy(&written?).trim().to_owned();
+        (!written.is_empty()).then_some(written)
     }
 
     /// `HEAD` 与 `rev` 的合并基；没有共同的提交时为 `None`。

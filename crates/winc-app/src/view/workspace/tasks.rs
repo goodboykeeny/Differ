@@ -102,6 +102,7 @@ pub(in crate::view) fn draw_tasks(app: &mut App, frame: &mut Frame<'_>) {
     draw_chips(app, frame, row(0), &chips, clip, &mut hits);
     let ranges = [
         (t!("tasks-range-branch"), TaskRange::Branch),
+        (t!("tasks-range-mine"), TaskRange::Mine),
         (t!("tasks-range-uncommitted"), TaskRange::Uncommitted),
     ];
     let chips: Vec<_> = (ranges.iter())
@@ -149,7 +150,10 @@ pub(in crate::view) fn draw_tasks(app: &mut App, frame: &mut Frame<'_>) {
             TaskRow::Project(i) => TaskTarget::Project(i),
             TaskRow::File(i, f) => TaskTarget::File(i, f),
         };
-        let hovered = app.pointer.hover == Hover::Tasks(target);
+        // 鼠标在项目行的基线名字上时，整行也算悬停。
+        let on_base = matches!(*row, TaskRow::Project(i)
+            if app.pointer.hover == Hover::Tasks(TaskTarget::Base(i)));
+        let hovered = on_base || app.pointer.hover == Hover::Tasks(target);
         let current = matches!(*row, TaskRow::File(i, f) if app.tasks.current == Some((i, f)));
         if let Some(color) = row_color(p, current, true, hovered) {
             frame.rect_clipped(pill, RADIUS_ROW, color, clip);
@@ -186,20 +190,27 @@ pub(in crate::view) fn draw_tasks(app: &mut App, frame: &mut Frame<'_>) {
                 let open = !app.tasks.collapsed.contains(&project.root);
                 let turned = if open { FRAC_PI_2 } else { 0.0 };
                 icons::chevron_turned(frame, (pill.x + 10.0, cy), 6.0, turned, p.text_dim, clip);
-                let detail = match &project.error {
-                    Some(error) => error.clone(),
-                    None => format!("{} · {}", project.base_name, project.files.len()),
-                };
-                let color = if project.error.is_some() {
-                    p.error
-                } else {
-                    p.text_muted
-                };
                 let x = pill.x + 22.0;
                 let name_w = frame.measure(Font::ui(app.fonts.ui), &project.name);
                 let room = (right - x - name_w - 10.0).max(0.0);
-                let detail = ellipsize(frame, &detail, small, room);
-                let right = tail(frame, &detail, color, right);
+                let right = if let Some(error) = &project.error {
+                    let detail = ellipsize(frame, error, small, room);
+                    tail(frame, &detail, p.error, right)
+                } else {
+                    // 文件数在右端，左边是基线的名字；能换基线时名字可以点，悬停时变亮。
+                    let count = format!("· {}", project.files.len());
+                    let count_w = frame.measure(Font::ui(small), &count);
+                    let count_right = tail(frame, &count, p.text_muted, right) + 4.0;
+                    let room = (room - count_w - 4.0).max(0.0);
+                    let base = ellipsize(frame, &project.base_name, small, room);
+                    let color = if on_base { p.text } else { p.text_muted };
+                    let left = tail(frame, &base, color, count_right);
+                    if !project.bases.is_empty() && !base.is_empty() {
+                        let rect = Rect::new(left + 4.0, pill.y, count_right - left, pill.h);
+                        hits.push((rect.intersect(clip), TaskTarget::Base(i)));
+                    }
+                    left
+                };
                 let name = ellipsize(frame, &project.name, app.fonts.ui, (right - x).max(0.0));
                 ui_text(frame, app, x, line, &name, p.text, clip);
             }
