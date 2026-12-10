@@ -203,9 +203,7 @@ impl Git {
             (_, None) => (None, String::new()),
             (TaskRange::Uncommitted, Some(head)) => (Some(head), "HEAD".to_owned()),
             (TaskRange::Mine, Some(head)) => {
-                // 撤销提交要做合并，会运行仓库配置里的合并驱动：配置不可信时不做。
-                self.require_trust(root)?;
-                let (tree, count) = self.without_mine(root, &head, rules, cancel);
+                let (tree, count) = self.without_mine(root, &head, rules, cancel)?;
                 synthetic = true;
                 (Some(tree), winc_i18n::t!("tasks-my-commits", count = count))
             }
@@ -435,7 +433,7 @@ impl Git {
         head: &str,
         rules: &TaskRules,
         cancel: &Cancel,
-    ) -> (String, usize) {
+    ) -> Result<(String, usize), String> {
         let mut tree = format!("{head}^{{tree}}");
         let created = head_branch(root).and_then(|branch| {
             let log = self.reflog(root, &format!("refs/heads/{branch}"), cancel);
@@ -448,7 +446,7 @@ impl Git {
         });
         let fork = created.or_else(|| Some(self.task_base(root, rules, cancel)?.1));
         let Some(fork) = fork else {
-            return (tree, 0);
+            return Ok((tree, 0));
         };
         let mut command = self.command(root);
         // 形如 `名字 <邮箱> 时刻 时区`：就是现在提交会写下的作者。
@@ -469,12 +467,16 @@ impl Git {
         });
         let mut count = 0;
         for oid in mine {
+            // 撤销提交要做合并，会运行仓库配置里的合并驱动：配置不可信时不做。
+            if count == 0 {
+                self.require_trust(root)?;
+            }
             if let Some(next) = self.revert_in_tree(root, &tree, oid, cancel) {
                 tree = next;
                 count += 1;
             }
         }
-        (tree, count)
+        Ok((tree, count))
     }
 
     /// 在树 `tree` 上撤销提交 `oid`，返回撤完的树；不改动工作区和暂存区。撤不掉时为 `None`。
