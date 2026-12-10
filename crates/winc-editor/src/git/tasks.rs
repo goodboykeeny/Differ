@@ -441,7 +441,12 @@ impl Git {
             let start = subject.strip_prefix("branch: Created from ")?;
             // 从远程的同名分支签出的：起点是别处推上来的任务分支，不是任务的分叉点。
             let start = start.strip_prefix("refs/remotes/").unwrap_or(start);
-            let same = (start.strip_suffix(branch.as_str())).is_some_and(|r| r.ends_with('/'));
+            let remotes = self.remotes(root, cancel).unwrap_or_default();
+            let same = (remotes.iter()).any(|remote| {
+                (start.strip_prefix(remote.as_str()))
+                    .and_then(|rest| rest.strip_prefix('/'))
+                    .is_some_and(|rest| rest == branch)
+            });
             (!same).then(|| oid.clone())
         });
         let fork = created.or_else(|| Some(self.task_base(root, rules, cancel)?.1));

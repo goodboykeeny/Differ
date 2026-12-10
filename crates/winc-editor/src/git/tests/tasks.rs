@@ -508,6 +508,34 @@ fn my_commits_count_pushed_commits_in_a_clone_and_need_a_trusted_config() {
         git.task_changes(&clone, TaskRange::Branch, None, &rules, &cancel)
             .is_ok()
     );
+
+    // 没有我的提交要撤销时不做合并，未提交的改动照常列出。
+    git_at(&clone, &["checkout", "-q", "-b", "task-10", "4.3.0"]);
+    std::fs::write(clone.join("draft.txt"), "draft\n").unwrap();
+    let mine = (git.task_changes(&clone, TaskRange::Mine, None, &rules, &cancel)).unwrap();
+    assert_eq!(names(&mine), ["draft.txt"]);
+
+    // 从带前缀的本地分支建的同名分支：起点仍是分叉点，那个分支后来追上任务也不影响。
+    git_at(&clone, &["config", "--unset", "merge.x.driver"]);
+    git.inspect(&clone).unwrap();
+    git_at(
+        &clone,
+        &["checkout", "-q", "-b", "feature/task-11", "4.3.0"],
+    );
+    git_at(
+        &clone,
+        &["checkout", "-q", "-b", "task-11", "feature/task-11"],
+    );
+    git_at(&clone, &["add", "draft.txt"]);
+    git_at(&clone, &["commit", "-q", "-m", "draft"]);
+    git_at(&clone, &["branch", "-f", "feature/task-11", "task-11"]);
+    let mine = (git.task_changes(&clone, TaskRange::Mine, None, &rules, &cancel)).unwrap();
+    assert_eq!(names(&mine), ["draft.txt"]);
+    assert!(
+        mine.synthetic && mine.base_name.contains('1'),
+        "{}",
+        mine.base_name
+    );
 }
 
 #[test]
