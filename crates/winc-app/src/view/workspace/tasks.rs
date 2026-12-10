@@ -99,7 +99,7 @@ pub(in crate::view) fn draw_tasks(app: &mut App, frame: &mut Frame<'_>) {
         let on = app.tasks.keyword == Some(i);
         chips.push((keyword, TaskTarget::Keyword(Some(i)), on));
     }
-    draw_chips(app, frame, row(0), &chips, clip, &mut hits);
+    draw_chips(app, frame, row(0), &chips, false, clip, &mut hits);
     let ranges = [
         (t!("tasks-range-branch"), TaskRange::Branch),
         (t!("tasks-range-mine"), TaskRange::Mine),
@@ -114,7 +114,7 @@ pub(in crate::view) fn draw_tasks(app: &mut App, frame: &mut Frame<'_>) {
             )
         })
         .collect();
-    draw_chips(app, frame, row(1), &chips, clip, &mut hits);
+    draw_chips(app, frame, row(1), &chips, true, clip, &mut hits);
 
     let list = app.task_list();
     let rows = app.task_rows();
@@ -248,19 +248,34 @@ pub(in crate::view) fn draw_tasks(app: &mut App, frame: &mut Frame<'_>) {
     app.hits.tasks = hits;
 }
 
-/// 在 `row` 里从左到右绘制一排可以选中的小按钮，选中的铺强调色；放不下的不绘制。
+/// 在 `row` 里从左到右绘制一排可以选中的小按钮，选中的铺强调色。
+///
+/// 放不下时，`shrink` 把各个按钮按比例收窄、文字截短，一个都不少；否则放不下的不绘制。
 fn draw_chips(
     app: &App,
     frame: &mut Frame<'_>,
     row: Rect,
     chips: &[(String, TaskTarget, bool)],
+    shrink: bool,
     clip: Rect,
     hits: &mut Vec<(Rect, TaskTarget)>,
 ) {
     let p = &*app.palette;
     let size = app.fonts.ui_small;
     let mut x = row.x;
+    let fixed =
+        chips.len() as f32 * 2.0 * CHIP_PAD + chips.len().saturating_sub(1) as f32 * CHIP_GAP;
+    let text: f32 = (chips.iter())
+        .map(|(name, ..)| frame.measure(Font::ui(size), name))
+        .sum();
+    let scale = if shrink && text > 0.0 {
+        ((row.w - fixed) / text).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
     for (name, target, on) in chips {
+        let room = frame.measure(Font::ui(size), name) * scale;
+        let name = &*ellipsize(frame, name, size, room);
         let w = frame.measure(Font::ui(size), name) + 2.0 * CHIP_PAD;
         if x + w > row.right() {
             break;
