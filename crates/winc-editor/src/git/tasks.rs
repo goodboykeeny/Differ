@@ -203,6 +203,8 @@ impl Git {
             (_, None) => (None, String::new()),
             (TaskRange::Uncommitted, Some(head)) => (Some(head), "HEAD".to_owned()),
             (TaskRange::Mine, Some(head)) => {
+                // 撤销提交要做合并，会运行仓库配置里的合并驱动：配置不可信时不做。
+                self.require_trust(root)?;
                 let (tree, count) = self.without_mine(root, &head, rules, cancel);
                 synthetic = true;
                 (Some(tree), winc_i18n::t!("tasks-my-commits", count = count))
@@ -438,9 +440,11 @@ impl Git {
         let created = head_branch(root).and_then(|branch| {
             let log = self.reflog(root, &format!("refs/heads/{branch}"), cancel);
             let (_, oid, subject) = log.last()?;
-            subject
-                .starts_with("branch: Created from ")
-                .then(|| oid.clone())
+            let start = subject.strip_prefix("branch: Created from ")?;
+            // 从远程的同名分支签出的：起点是别处推上来的任务分支，不是任务的分叉点。
+            let start = start.strip_prefix("refs/remotes/").unwrap_or(start);
+            let same = (start.strip_suffix(branch.as_str())).is_some_and(|r| r.ends_with('/'));
+            (!same).then(|| oid.clone())
         });
         let fork = created.or_else(|| Some(self.task_base(root, rules, cancel)?.1));
         let Some(fork) = fork else {

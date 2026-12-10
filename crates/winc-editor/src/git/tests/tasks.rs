@@ -476,6 +476,41 @@ fn my_commits_leave_out_merged_changes_and_survive_merging_into_a_release() {
 }
 
 #[test]
+fn my_commits_count_pushed_commits_in_a_clone_and_need_a_trusted_config() {
+    let Some(git) = real_git() else {
+        return;
+    };
+    let root = crate::test_util::scratch("task-mine-clone");
+    merged_task(&root);
+    let rules = TaskRules {
+        baselines: vec!["4.*".to_owned()],
+    };
+    let cancel = Cancel::default();
+
+    // 克隆后签出远程的任务分支：分支的起点是远程的同名分支，不算分叉点，改按基线分支找；
+    // 已经推上去的提交仍算我的。
+    let clone = root.join("clone");
+    let from = root.join("core").to_string_lossy().into_owned();
+    git_at(&root, &["clone", "-q", &from, "clone"]);
+    git_at(&clone, &["checkout", "-q", "task-9"]);
+    let clone = winc_config::files::canonicalize(&clone).unwrap();
+    let mine = (git.task_changes(&clone, TaskRange::Mine, None, &rules, &cancel)).unwrap();
+    assert_eq!(names(&mine), ["a.txt", "mine.txt"]);
+
+    // 仓库的配置里有合并驱动：信任之前不做撤销提交用的合并，其他范围照常。
+    git_at(&clone, &["config", "merge.x.driver", "false"]);
+    git.inspect(&clone).unwrap();
+    assert!(
+        git.task_changes(&clone, TaskRange::Mine, None, &rules, &cancel)
+            .is_err()
+    );
+    assert!(
+        git.task_changes(&clone, TaskRange::Branch, None, &rules, &cancel)
+            .is_ok()
+    );
+}
+
+#[test]
 fn old_gits_revert_a_commit_in_a_scratch_index() {
     let Some(git) = real_git() else {
         return;
