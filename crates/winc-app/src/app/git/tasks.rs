@@ -387,12 +387,21 @@ impl App {
         };
         let (range, rules) = (self.tasks.range, self.task_rules());
         let chosen = self.state.task_bases.clone();
+        // 任务的工作树不一定当过活动仓库：上次信任过的配置在这里认回来。
+        let trusted: Vec<(PathBuf, u64)> = (task.projects.iter())
+            .filter_map(|p| Some((p.root.clone(), self.state.trusted_repo(&p.root)?)))
+            .collect();
         self.tasks.changes_request += 1;
         self.tasks.loading = true;
         let request = self.tasks.changes_request;
         let sender = self.tasks.results.0.clone();
         self.spawn_git(UserEvent::Tasks, move |tool| {
             let cancel = Cancel::default();
+            if let Ok(git) = &tool {
+                for (root, fingerprint) in &trusted {
+                    git.trust(root, *fingerprint);
+                }
+            }
             let changes = (task.projects.iter())
                 .map(|project| {
                     let chosen = chosen.iter().find(|(tree, _)| *tree == project.root);
